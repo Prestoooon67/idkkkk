@@ -1204,7 +1204,7 @@ func _update_security(delta: float) -> void:
 		# Staff slow down as suspicion fades. Sitting below 2.5 lets them
 		# continue down the aisle instead of stopping to challenge the player.
 		var speed := 0.45 + rating * 0.72
-		var passing := is_sitting and rating < 2.5
+		var passing := is_sitting and rating < 2.5 and not bool(unit.get("saw_player_sit", false))
 		if passing:
 			var pass_target := Vector3(0.0,guard.global_position.y,player.global_position.z - 7.0)
 			var pass_offset := pass_target - guard.global_position
@@ -1473,6 +1473,25 @@ func _make_person_fall(victim: Node3D) -> void:
 	fall.tween_interval(0.7)
 	fall.tween_callback(victim.queue_free)
 
+
+func _staff_sees_player(guard: Node3D) -> bool:
+	if not is_instance_valid(guard):
+		return false
+
+	var offset := player.global_position - guard.global_position
+	offset.y = 0.0
+
+	if offset.length() > 10.0:
+		return false
+
+	if offset.length() < 0.01:
+		return true
+
+	var forward := -guard.global_transform.basis.z
+	forward.y = 0.0
+	forward = forward.normalized()
+
+	return forward.dot(offset.normalized()) > 0.35
 
 func _report_punch_witnesses(victim: Dictionary) -> void:
 	var victim_room := int(victim.get("room", room_index))
@@ -1743,10 +1762,10 @@ func _nearest_empty_seat(max_distance: float = 3.5) -> int:
 	return best_index
 
 	
+
 func _sit_down(seat_index: int) -> void:
 	if seat_index < 0 or seat_index >= seats.size():
 		return
-
 	if bool(seats[seat_index].get("occupied", false)):
 		return
 
@@ -1754,8 +1773,12 @@ func _sit_down(seat_index: int) -> void:
 
 	is_sitting = true
 	sitting_seat_index = seat_index
-
 	seats[seat_index]["occupied"] = true
+
+	# Record which staff members actually saw the player sit.
+	for unit in security_units:
+		var guard := unit.get("node") as Node3D
+		unit["saw_player_sit"] = _staff_sees_player(guard)
 
 	player.velocity = Vector3.ZERO
 
@@ -1764,17 +1787,15 @@ func _sit_down(seat_index: int) -> void:
 
 	player.global_position = seat_position
 	player.global_position.y = 0.78
-
 	player.rotation.y = -PI * 0.5 if seat_position.x < 0.0 else PI * 0.5
-
 	cam.position.y = 0.47
 
 	gun_out = false
-
 	if is_instance_valid(gun_model):
 		gun_model.visible = false
 
 	_say("You sit down. Press E to stand up.")
+
 
 func _stand_up() -> void:
 	if not is_sitting:
