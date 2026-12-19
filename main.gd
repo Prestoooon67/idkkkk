@@ -843,38 +843,51 @@ func _create_fist_model() -> void:
 func _punch() -> void:
 	if not is_instance_valid(fist_model):
 		_create_fist_model()
+
 	fist_model.visible = true
 	fist_model.position = Vector3(0.38,-0.34,-0.62)
+
 	var punch_tween := create_tween()
 	punch_tween.tween_property(fist_model, "position:z", -1.12, 0.09)
 	punch_tween.tween_property(fist_model, "position:z", -0.62, 0.16)
 	punch_tween.tween_callback(func(): fist_model.visible = false)
+
 	var origin: Vector3 = cam.global_position
 	var direction: Vector3 = -cam.global_transform.basis.z.normalized()
 	var best: Dictionary = {}
 	var best_distance := 999.0
+
 	for person in people:
 		if not is_instance_valid(person.node) or int(person.room) != room_index:
 			continue
+
 		var target: Vector3 = person.node.global_position + Vector3(0,0.75,0)
 		var offset: Vector3 = target - origin
 		var along: float = offset.dot(direction)
+
 		if along < 0.0 or along > 1.8:
 			continue
+
 		var miss: float = (origin + direction * along).distance_to(target)
+
 		if miss < 0.62 and along < best_distance:
 			best = person
 			best_distance = along
+
 	if not best.is_empty():
 		best.health = int(best.get("health",100)) - 25
+
 		if is_instance_valid(best.get("head")):
 			var head_node: Node3D = best.head
-			var original_rotation := head_node.rotation
-			var head_tween := create_tween()
-			head_tween.tween_property(head_node,"rotation",original_rotation + Vector3(-0.48,0.0,0.0),0.07)
-		head_tween.tween_property(head_node,"rotation",original_rotation,0.28).set_trans(Tween.TRANS_ELASTIC).set_ease(Tween.EASE_OUT)
+			var original_rotation: Vector3 = head_node.rotation
+			var head_tween: Tween = create_tween()
+
+			head_tween.tween_property(head_node, "rotation", original_rotation + Vector3(-0.48,0.0,0.0), 0.07)
+			head_tween.tween_property(head_node, "rotation", original_rotation, 0.28).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
+
 		_spawn_red_sparks(best.node.global_position + Vector3(0,0.75,0))
 		_say("You punched %s!" % str(best.name))
+
 		if int(best.health) <= 0:
 			var victim: Node3D = best.node
 			_cancel_person_report(best)
