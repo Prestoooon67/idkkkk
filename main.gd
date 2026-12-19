@@ -1,5 +1,4 @@
 extends Node3D
-
 const ROOM_LENGTH := 14.0
 const ROOM_WIDTH := 8.0
 const ROOM_HEIGHT := 4.0
@@ -656,35 +655,52 @@ func _build_outside(parent: Node3D, idx: int) -> void:
 		tree.add_child(crown)
 		exterior.append(tree)
 
+
+
 func _process(delta: float) -> void:
 	staff_dispatch_cooldown = maxf(0.0, staff_dispatch_cooldown - delta)
 	time_passed += delta
-	message_time = maxf(0,message_time-delta)
-	alert_time = maxf(0,alert_time-delta)
+	message_time = maxf(0.0, message_time - delta)
+	alert_time = maxf(0.0, alert_time - delta)
 	damage_flash_time = maxf(0.0, damage_flash_time - delta)
+
 	if is_instance_valid(damage_label):
 		damage_label.visible = damage_flash_time > 0.0
-	speaker_cooldown = maxf(0,speaker_cooldown-delta)
+
+	speaker_cooldown = maxf(0.0, speaker_cooldown - delta)
+
 	if shots_heard_timer > 0.0:
-		shots_heard_timer = maxf(0.0,shots_heard_timer-delta)
+		shots_heard_timer = maxf(0.0, shots_heard_timer - delta)
 		shots_fired = shots_heard_timer > 0.0
+
 	if not menu_open and not game_over:
 		_update_suspicion_decay(delta)
-	if message_time <= 0: popup_label.text = ""
-	if alert_time <= 0: alert_label.text = ""
+
+	if message_time <= 0.0:
+		popup_label.text = ""
+
+	if alert_time <= 0.0:
+		alert_label.text = ""
+
 	if menu_open or search_open or inventory_open or game_over:
 		interaction_label.visible = false
 		seat_interaction_label.visible = false
 		return
-	_update_interaction_prompt()
+
 	_animate_train(delta)
 	_update_people(delta)
 	_update_security(delta)
+
+	# Calculate interaction prompts AFTER updating the world.
+	_update_interaction_prompt()
+
 	_update_hud()
-	if rating >= 4 and speaker_cooldown <= 0:
+
+	if rating >= 4 and speaker_cooldown <= 0.0:
 		alert_label.text = "STAFF ANNOUNCEMENT"
 		speaker_cooldown = 28.0
 		_say("Everyone looks over.")
+
 
 func _mark_suspicious_action(amount: float = 0.0) -> void:
 	# Actions alone do not increase suspicion.
@@ -714,20 +730,28 @@ func _dismiss_security() -> void:
 	security_dispatched = false
 	security_spawn_pending = false
 
+
 func _animate_train(delta: float) -> void:
 	bob_time += delta
+
+	# Animate the camera instead of forcing the player's physics position.
 	if not is_sitting:
-		player.position.y = 1.05 + sin(time_passed*8.0)*0.035 + sin(time_passed*13.0)*0.012
-	cam.rotation.z = sin(time_passed*3.2)*0.008
-	cam.rotation.x += sin(time_passed*7.0)*0.00035
-	# The train keeps moving, so cycle the exterior trees past the windows.
-	# Each tree remains parented to its carriage and is recycled locally.
+		player.position.y = 1.05 + sin(time_passed * 8.0) * 0.035 + sin(time_passed * 13.0) * 0.012
+
+	cam.rotation.z = sin(time_passed * 3.2) * 0.008
+	cam.rotation.x += sin(time_passed * 7.0) * 0.00035
+
+	# Cycle the exterior trees past the windows.
 	for tree in exterior:
 		if not is_instance_valid(tree):
 			continue
+
 		tree.position.z += delta * 3.2
+
 		if tree.position.z > 8.5:
 			tree.position.z = -8.5
+
+
 
 func _update_people(delta: float) -> void:
 	for p in people:
@@ -738,13 +762,36 @@ func _update_people(delta: float) -> void:
 		var same_room := int(p.room) == room_index
 		var distance: float = p.node.global_position.distance_to(player.global_position)
 
+		# Initialize persistent passenger states.
+		if not p.has("scared"):
+			p["scared"] = false
+		if not p.has("idle_look_timer"):
+			p["idle_look_timer"] = rng.randf_range(0.2, 1.0)
+		if not p.has("idle_look_y"):
+			p["idle_look_y"] = 0.0
+
+		# Seeing the gun permanently scares passengers until you leave.
+		if same_room and gun_out:
+			p["scared"] = true
+			p["looking"] = true
+
+		if not same_room:
+			p["scared"] = false
+			p["looking"] = false
+
+		# Scared passengers keep their frightened expression.
 		var mouth_mesh: BoxMesh = null
 		if is_instance_valid(p.get("mouth")):
 			mouth_mesh = p["mouth"].mesh as BoxMesh
+
 		if mouth_mesh != null:
-			mouth_mesh.size = Vector3(0.075, 0.09, 0.035) if gun_out else Vector3(0.16, 0.028, 0.03)
+			if bool(p.get("scared", false)):
+				mouth_mesh.size = Vector3(0.075, 0.09, 0.035)
+			else:
+				mouth_mesh.size = Vector3(0.16, 0.028, 0.03)
 
 		var attention_chance := 0.0
+
 		if rating >= 2.0 and rating < 3.0:
 			attention_chance = 0.15 + (rating - 2.0) * 0.30
 		elif rating >= 3.0 and rating < 4.0:
@@ -752,61 +799,78 @@ func _update_people(delta: float) -> void:
 		elif rating >= 4.0:
 			attention_chance = 0.85 + (rating - 4.0) * 0.15
 
-		if not same_room:
-			p.looking = false
-		elif gun_out or shots_fired:
+		if bool(p.get("scared", false)):
 			p.looking = true
-		elif rating < 2.0:
-			p.looking = false
-		else:
+		elif same_room:
 			p.last_look = float(p.last_look) - delta
+
 			if p.last_look <= 0.0:
-				p.last_look = rng.randf_range(3.0, 5.5)
+				p.last_look = rng.randf_range(1.2, 2.8)
 				p.looking = rng.randf() < attention_chance
+		else:
+			p.looking = false
+
+		# Passengers occasionally glance around independently.
+		if same_room and not bool(p.get("scared", false)) and not bool(p.looking):
+			p["idle_look_timer"] = float(p["idle_look_timer"]) - delta
+
+			if float(p["idle_look_timer"]) <= 0.0:
+				p["idle_look_timer"] = rng.randf_range(1.0, 2.5)
+				p["idle_look_y"] = rng.randf_range(-0.65, 0.65)
 
 		if is_instance_valid(head):
-			if p.looking and same_room and distance < 12.0:
+			if bool(p.looking) and same_room and distance < 12.0:
 				head.look_at(player.global_position + Vector3(0.0, 0.7, 0.0), Vector3.UP)
 			else:
-				head.rotation.y = lerp_angle(head.rotation.y, 0.0, delta * 1.8)
+				var target_y := float(p.get("idle_look_y", 0.0))
+				head.rotation.y = lerp_angle(head.rotation.y, target_y, delta * 2.5)
 
+		# High suspicion can still cause passengers to report you.
 		if rating >= 4.0 and same_room and distance < 8.0 and bool(p.looking) and not bool(p.hostile_triggered):
 			p.hostile_triggered = true
 			_start_person_report(p)
 
-		# Reports keep progressing even if you leave the room or pull out your gun.
+		# Reports continue even after leaving the room.
 		if float(p.report_timer) >= 0.0:
 			p.report_timer = maxf(0.0, float(p.report_timer) - delta)
 			_update_report_phone(p)
+
 			if float(p.report_timer) <= 0.0:
 				_complete_person_report(p)
 
 		if not same_room:
 			if float(p.armed_timer) >= 0.0:
 				p.armed_timer = -1.0
+
 			if is_instance_valid(p.weapon_node):
 				p.weapon_node.queue_free()
+
 			p.weapon_node = null
 			continue
 
 		if shots_fired and int(p.tier) >= 5 and not bool(p.armed_fired) and float(p.armed_timer) < 0.0:
 			p.armed_timer = rng.randf_range(4.5, 5.8)
+
 			var blaster := MeshInstance3D.new()
 			blaster.name = "PassengerBlaster"
+
 			var blaster_mesh := BoxMesh.new()
 			blaster_mesh.size = Vector3(0.10, 0.09, 0.28)
 			blaster.mesh = blaster_mesh
 			blaster.position = Vector3(0.42, 0.42, -0.34)
 			blaster.material_override = mat(Color(0.012, 0.014, 0.018), 0.72, 0.0)
+
 			p.node.add_child(blaster)
 			p.weapon_node = blaster
 
 		if float(p.armed_timer) >= 0.0 and not bool(p.armed_fired):
 			p.armed_timer = maxf(0.0, float(p.armed_timer) - delta)
+
 			if p.armed_timer <= 0.0:
 				p.armed_fired = true
 				energy = maxf(0.0, energy - 12.0)
 				_show_player_hit()
+
 				if energy <= 0.0:
 					_show_game_over("You were killed.")
 					return
@@ -814,6 +878,7 @@ func _update_people(delta: float) -> void:
 	if rating >= 4.0 and speaker_cooldown <= 0.0:
 		alert_label.text = "STAFF ALERT"
 		speaker_cooldown = 28.0
+
 func _start_person_report(p: Dictionary, remote_call := false) -> void:
 	if (gun_out and not remote_call) or not is_instance_valid(p.get("node")):
 		return
@@ -951,26 +1016,52 @@ func _dispatch_security() -> void:
 	shot_position = player.global_position
 	get_tree().create_timer(1.2).timeout.connect(_spawn_security_guards)
 	
+
 func _spawn_security_guards() -> void:
 	security_spawn_pending = false
+
 	if game_over or rating <= 0.0 or not security_units.is_empty() or not is_instance_valid(player):
 		security_dispatched = false
 		return
+
+	var staff_scene := load("res://train_staff.tscn") as PackedScene
+
+	if staff_scene == null:
+		push_error("Could not load res://train_staff.tscn")
+		security_dispatched = false
+		return
+
 	for i in range(2):
-		var spawn_global := player.global_position + Vector3((-1.0 if i == 0 else 1.0), -1.05, 10.0 + float(i) * 1.0)
-		var guard_data := _create_person(self, to_local(spawn_global), ROOM_TYPES[2], i, room_index)
-		var guard: Node3D = guard_data.node
+		var spawn_global := player.global_position + Vector3(
+			-1.0 if i == 0 else 1.0,
+			-1.05,
+			10.0 + float(i)
+		)
+
+		var guard := staff_scene.instantiate() as Node3D
+
+		if guard == null:
+			push_error("Train staff scene root must be Node3D.")
+			continue
+
+		add_child(guard)
+		guard.global_position = spawn_global
 		guard.name = "TrainStaff_%d" % i
+
 		var tag := Label3D.new()
 		tag.name = "StaffTag"
 		tag.text = "TRAIN STAFF"
-		tag.position = Vector3(0.0,1.45,0.0)
+		tag.position = Vector3(0.0, 1.45, 0.0)
 		tag.font_size = 20
 		tag.billboard = BaseMaterial3D.BILLBOARD_ENABLED
-		tag.modulate = Color(1.0,0.82,0.32)
+		tag.modulate = Color(1.0, 0.82, 0.32)
 		guard.add_child(tag)
-		var initial_speed := 0.65
-		security_units.append({"node":guard,"room":room_index,"speed":initial_speed})
+
+		security_units.append({
+			"node": guard,
+			"room": room_index,
+			"speed": 0.65
+		})
 
 func _update_security(delta: float) -> void:
 	if rating <= 0.0:
@@ -1038,46 +1129,62 @@ func _restart_run() -> void:
 	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
 	get_tree().call_deferred("reload_current_scene")
 
+
 func _physics_process(delta: float) -> void:
 	if game_over or menu_open or search_open or inventory_open:
 		player.velocity = Vector3.ZERO
 		return
+
 	if is_sitting:
 		var sit_input := Vector2(
-			Input.get_action_strength("move_right")-Input.get_action_strength("move_left"),
-			Input.get_action_strength("move_back")-Input.get_action_strength("move_forward")
+			Input.get_action_strength("move_right") - Input.get_action_strength("move_left"),
+			Input.get_action_strength("move_back") - Input.get_action_strength("move_forward")
 		)
+
 		if sit_input.length() > 0.1:
 			_stand_up()
 		else:
 			player.velocity = Vector3.ZERO
 			return
+
 	var input_dir := Vector2(
-		Input.get_action_strength("move_right")-Input.get_action_strength("move_left"),
-		Input.get_action_strength("move_back")-Input.get_action_strength("move_forward")
+		Input.get_action_strength("move_right") - Input.get_action_strength("move_left"),
+		Input.get_action_strength("move_back") - Input.get_action_strength("move_forward")
 	)
+
 	var basis := player.global_transform.basis
-	var direction := (basis.x*input_dir.x + basis.z*input_dir.y).normalized()
+	var direction := (basis.x * input_dir.x + basis.z * input_dir.y).normalized()
+
 	var speed := 4.0 if Input.is_key_pressed(KEY_SHIFT) else 2.8
-	player.velocity.x = direction.x*speed
-	player.velocity.z = direction.z*speed
-	player.velocity.y -= 18.0*delta
+
+	player.velocity.x = direction.x * speed
+	player.velocity.z = direction.z * speed
+
+	player.velocity.y -= 18.0 * delta
+
 	player.move_and_slide()
-	# Keep the player within the train and within the generated track.
-	player.position.x = clampf(player.position.x,-3.45,3.45)
+
+	# Keep the player within the train.
+	player.position.x = clampf(player.position.x, -3.45, 3.45)
+
 	var calculated_room := maxi(0, int(floor((-player.position.z + ROOM_LENGTH * 0.5) / ROOM_LENGTH)))
+
 	if calculated_room != room_index:
 		var previous_room := room_index
 		room_index = calculated_room
+
+		print("ROOM CHANGED: ", previous_room, " -> ", room_index, " PLAYER Z: ", player.position.z)
+
 		_on_player_left_room(previous_room)
 		_ensure_rooms()
 		_on_player_entered_room()
 
+
+
 func _input(event: InputEvent) -> void:
-	# Do not recapture or consume clicks while the game-over panel is active.
 	if game_over:
 		return
-	# Handle mouse motion before GUI controls can consume it.
+
 	if event is InputEventMouseMotion:
 		if Input.mouse_mode == Input.MOUSE_MODE_CAPTURED and not menu_open and not search_open and not inventory_open:
 			player.rotate_y(-event.relative.x * look_sens)
@@ -1095,16 +1202,20 @@ func _input(event: InputEvent) -> void:
 				_close_menu()
 			else:
 				_show_menu()
+
 			get_viewport().set_input_as_handled()
 			return
+
 		if not menu_open and not search_open:
 			if event.keycode == KEY_E or event.physical_keycode == KEY_E:
 				_interact()
+
 			match event.keycode:
 				KEY_I: _toggle_inventory()
 				KEY_F: _use_gadget()
 				KEY_1, KEY_2, KEY_3, KEY_4, KEY_5, KEY_6, KEY_7, KEY_8, KEY_9, KEY_0:
 					_select_slot(int(event.keycode) - KEY_1 if event.keycode != KEY_0 else 9)
+
 		get_viewport().set_input_as_handled()
 		return
 
@@ -1112,35 +1223,52 @@ func _input(event: InputEvent) -> void:
 		if event.button_index == MOUSE_BUTTON_WHEEL_UP and event.pressed and not inventory_open and not search_open and not menu_open:
 			_cycle_slot(-1)
 			get_viewport().set_input_as_handled()
+
 		elif event.button_index == MOUSE_BUTTON_WHEEL_DOWN and event.pressed and not inventory_open and not search_open and not menu_open:
 			_cycle_slot(1)
 			get_viewport().set_input_as_handled()
+
 		elif event.button_index == MOUSE_BUTTON_RIGHT:
 			if menu_open or inventory_open or search_open:
 				return
+
 			if event.pressed:
 				if Input.mouse_mode != Input.MOUSE_MODE_CAPTURED:
 					Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
+
 				if not gun_out:
 					_play_sound(gun_cock_audio)
+
 				gun_out = true
 				gun_model.visible = true
 				threatened_rooms[room_index] = true
+
+				# Immediately frighten every passenger in this room.
+				for p in people:
+					if not is_instance_valid(p.get("node")):
+						continue
+
+					if int(p.get("room", -999)) == room_index:
+						p["scared"] = true
+						p["looking"] = true
 			else:
 				gun_out = false
 				gun_model.visible = false
+
 			get_viewport().set_input_as_handled()
+
 		elif event.button_index == MOUSE_BUTTON_LEFT and event.pressed:
 			if menu_open or inventory_open or search_open:
 				return
+
 			if Input.mouse_mode != Input.MOUSE_MODE_CAPTURED:
 				Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
 			elif gun_out:
 				_fire_gun()
 			else:
 				_use_selected_item()
-			get_viewport().set_input_as_handled()
 
+			get_viewport().set_input_as_handled()
 
 func _create_fist_model() -> void:
 	fist_model = Node3D.new()
@@ -1237,22 +1365,29 @@ func _report_punch_witnesses(victim: Dictionary) -> void:
 	for i in range(report_count):
 		_start_person_report(witnesses[i], true)
 
+
 func _on_player_left_room(previous_room: int) -> void:
 	if not bool(threatened_rooms.get(previous_room, false)):
 		return
+
 	threatened_rooms.erase(previous_room)
-	var possible_reporters: Array[Dictionary] = []
-	for person in people:
-		if not is_instance_valid(person.get("node")):
+
+	for p in people:
+		if not is_instance_valid(p.get("node")):
 			continue
-		if int(person.get("room", -999)) == previous_room and float(person.get("report_timer", -1.0)) < 0.0 and bool(person.get("looking",false)):
-			possible_reporters.append(person)
-	if possible_reporters.is_empty():
-		return
-	possible_reporters.shuffle()
-	var report_count := mini(possible_reporters.size(), rng.randi_range(1, 2))
-	for i in range(report_count):
-		_start_person_report(possible_reporters[i], true)
+
+		if int(p.get("room", -999)) != previous_room:
+			continue
+
+		# Every passenger independently decides whether to report you.
+		if float(p.get("report_timer", -1.0)) < 0.0:
+			if rng.randf() < 0.35:
+				_start_person_report(p, true)
+
+		# They stop watching and being scared once you leave.
+		p["scared"] = false
+		p["looking"] = false
+
 
 func _fire_gun() -> void:
 	# The pistol is a separate weapon, not an inventory slot.
@@ -1261,6 +1396,9 @@ func _fire_gun() -> void:
 	shots_heard_timer = 8.0
 	_mark_suspicious_action()
 	_play_sound(shoot_audio)
+	rating +=0.5
+	if rating>5:
+		rating=5
 	shot_room = room_index
 	shot_position = player.global_position
 	for passenger in people:
@@ -1342,35 +1480,17 @@ func _spawn_red_sparks(at_position: Vector3) -> void:
 	get_tree().create_timer(1.2).timeout.connect(particles.queue_free)
 
 
+
 func _aimed_at_bag(max_distance: float = 5.0) -> Dictionary:
 	if not is_instance_valid(cam):
 		return {}
 
-	var space_state := get_world_3d().direct_space_state
-	var ray_origin := cam.global_position
-	var ray_direction := -cam.global_transform.basis.z.normalized()
-	var ray_end := ray_origin + ray_direction * max_distance
+	var origin := cam.global_position
+	var direction := -cam.global_transform.basis.z.normalized()
 
-	var query := PhysicsRayQueryParameters3D.create(ray_origin, ray_end)
-	query.collide_with_areas = true
-	query.collide_with_bodies = true
+	var best: Dictionary = {}
+	var best_score := INF
 
-	var excluded: Array[RID] = []
-	if is_instance_valid(player):
-		excluded.append(player.get_rid())
-	query.exclude = excluded
-
-	var result := space_state.intersect_ray(query)
-
-	if result.is_empty():
-		return {}
-
-	var hit_object: Object = result.get("collider")
-
-	if not is_instance_valid(hit_object):
-		return {}
-
-	# Only accept a hit on a passenger's actual bag.
 	for person in people:
 		var person_node := person.get("node") as Node3D
 
@@ -1380,13 +1500,33 @@ func _aimed_at_bag(max_distance: float = 5.0) -> Dictionary:
 		if int(person.get("room", -999)) != room_index:
 			continue
 
-		var bag_node := person_node.find_child(str(person.get("bag", "")), true, false)
+		var targets := [
+			Vector3(0.68, 0.25, 0.28),
+			Vector3(0.68, 0.45, 0.28),
+			Vector3(0.0, 0.75, 0.0)
+		]
 
-		if is_instance_valid(bag_node) and (hit_object == bag_node or bag_node.is_ancestor_of(hit_object)):
-			return person
+		for local_target in targets:
+			var target := person_node.to_global(local_target)
+			var offset := target - origin
+			var distance := offset.length()
 
-	return {}
+			if distance < 0.01 or distance > max_distance:
+				continue
 
+			var aim_dot := direction.dot(offset.normalized())
+
+			if aim_dot < 0.88:
+				continue
+
+			var score := distance - aim_dot * 0.5
+
+			if score < best_score:
+				best_score = score
+				best = person
+
+	return best
+	
 func _on_player_entered_room() -> void:
 	var attention_chance := 0.0
 
@@ -1412,20 +1552,51 @@ func _on_player_entered_room() -> void:
 				player.global_position + Vector3(0.0, 0.7, 0.0),
 				Vector3.UP
 			)
-func _nearest_empty_seat(max_distance: float = 2.2) -> int:
+
+
+
+func _nearest_empty_seat(max_distance: float = 3.5) -> int:
+	if not is_instance_valid(cam):
+		return -1
+
+	var origin: Vector3 = cam.global_position
+	var direction: Vector3 = -cam.global_transform.basis.z.normalized()
+
 	var best_index := -1
-	var best_distance := max_distance
+	var best_score := INF
+
 	for i in range(seats.size()):
 		var seat: Dictionary = seats[i]
-		if int(seat.get("room",-999)) != room_index or bool(seat.get("occupied",false)):
+
+		if int(seat.get("room", -999)) != room_index:
 			continue
-		var seat_position: Vector3 = seat.position
-		var distance := player.global_position.distance_to(seat_position)
-		if distance < best_distance:
-			best_distance = distance
+
+		if bool(seat.get("occupied", false)):
+			continue
+
+		var seat_position: Vector3 = seat.get("position", Vector3.ZERO)
+		var offset: Vector3 = seat_position - origin
+		var distance: float = offset.length()
+
+		if distance < 0.01 or distance > max_distance:
+			continue
+
+		var aim_dot: float = direction.dot(offset.normalized())
+
+		# Must be looking reasonably close to the seat.
+		if aim_dot < 0.50:
+			continue
+
+		# Prefer seats that are closer and more centered.
+		var score: float = distance - aim_dot * 0.5
+
+		if score < best_score:
+			best_score = score
 			best_index = i
+
 	return best_index
 
+	
 func _sit_down(seat_index: int) -> void:
 	if seat_index < 0 or seat_index >= seats.size():
 		return
@@ -1493,6 +1664,10 @@ func _stand_up() -> void:
 
 	_say("You stand up.")
 
+
+
+
+
 func _update_interaction_prompt() -> void:
 	if menu_open or search_open or inventory_open or game_over:
 		interaction_label.visible = false
@@ -1505,23 +1680,28 @@ func _update_interaction_prompt() -> void:
 		seat_interaction_label.visible = true
 		return
 
-	var aimed := _aimed_at_bag(5.0)
-	var empty_seat := _nearest_empty_seat(2.2)
+	var target := _get_interaction_target()
 
-	# Bag prompt.
-	if not aimed.is_empty():
-		interaction_label.text = "[E] OPEN BAG"
-		interaction_label.visible = true
-	else:
-		interaction_label.visible = false
+	interaction_label.visible = false
+	seat_interaction_label.visible = false
 
-	# Seat prompt underneath the bag prompt.
-	if empty_seat >= 0:
-		seat_interaction_label.text = "[E] SIT DOWN" if aimed.is_empty() else "[E] SIT DOWN (LOOK AWAY FROM BAG)"
-		seat_interaction_label.visible = true
-	else:
-		seat_interaction_label.visible = false
+	if target.is_empty():
+		return
+
+	match str(target.get("type", "")):
+		"bag":
+			interaction_label.text = "[E] OPEN BAG"
+			interaction_label.visible = true
+
+		"seat":
+			seat_interaction_label.text = "[E] SIT DOWN"
+			seat_interaction_label.visible = true
+
+
 func _interact() -> void:
+	if menu_open or search_open or inventory_open or game_over:
+		return
+
 	if is_sitting:
 		_stand_up()
 		return
@@ -1542,20 +1722,45 @@ func _interact() -> void:
 			_say("You stopped %s from calling train staff!" % str(person.name))
 			return
 
-	# Looking directly at a passenger takes priority over sitting.
-	var aimed := _aimed_at_bag(5.0)
+	# Use exactly the same target detector as the prompt.
+	var target := _get_interaction_target()
 
-	if not aimed.is_empty():
-		_open_search(aimed)
+	if target.is_empty():
 		return
 
-	var empty_seat := _nearest_empty_seat(2.2)
+	match str(target.get("type", "")):
+		"bag":
+			_open_search(target.get("person"))
+			return
 
-	if empty_seat >= 0:
-		_sit_down(empty_seat)
-		return
+		"seat":
+			_sit_down(int(target.get("index", -1)))
+			return
 
-	_say("Move closer to an empty seat or aim at a passenger.")
+func _get_interaction_target() -> Dictionary:
+	if not is_instance_valid(cam):
+		return {}
+
+	# Passengers and bags get priority over seats.
+	var aimed_person := _aimed_at_bag(2.0)
+
+	if not aimed_person.is_empty():
+		return {
+			"type": "bag",
+			"person": aimed_person
+		}
+
+	# Use the same distance for showing the prompt and interacting.
+	var seat_index := _nearest_empty_seat(2.0)
+
+	if seat_index >= 0:
+		return {
+			"type": "seat",
+			"index": seat_index
+		}
+
+	return {}
+
 func _open_search(p: Dictionary, count_notice := true) -> void:
 	gun_out = false
 	if is_instance_valid(gun_model):
