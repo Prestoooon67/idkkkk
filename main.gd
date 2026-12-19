@@ -428,7 +428,7 @@ func _ensure_rooms() -> void:
 	for i in range(exterior.size() - 1, -1, -1):
 		if not is_instance_valid(exterior[i]):
 			exterior.remove_at(i)
-
+	_update_next_room_signs()
 	_update_hud()
 
 
@@ -493,6 +493,7 @@ func _update_passenger_gaze(p: Dictionary, delta: float, same_room: bool, distan
 
 func _generate_room(idx: int, typ: Dictionary) -> void:
 	var root := Node3D.new()
+	root.set_meta("room_type_name", str(typ.name))
 	root.name = "Room_%d_%s" % [idx,typ.name.replace(" ","")]
 	root.position.z = -float(idx)*ROOM_LENGTH
 	add_child(root)
@@ -562,9 +563,10 @@ func _generate_room(idx: int, typ: Dictionary) -> void:
 			for leg_x in [-0.32,0.32]:
 				for leg_z in [-0.32,0.32]:
 					solid_box(root,Vector3(table_x+leg_x,0.45,z+leg_z),Vector3(0.07,0.9,0.07),Color(0.19,0.17,0.15),"TableLeg")
-	# Label above the forward door.
+		# Label above the forward door.
 	var sign := Label3D.new()
-	sign.text = "CAR %d  •  %s" % [idx+1,typ.name.to_upper()]
+	sign.name = "NextRoomSign"
+	sign.text = "Next room: Unknown"
 	sign.position = Vector3(0,3.05,-6.55)
 	sign.font_size = 48
 	sign.modulate = Color(1.0,0.88,0.55)
@@ -591,7 +593,23 @@ func _generate_room(idx: int, typ: Dictionary) -> void:
 		local_people.append(person)
 	people.append_array(local_people)
 	_build_outside(root,idx)
+func _update_next_room_signs() -> void:
+	for room_id in room_nodes.keys():
+		var current_room := room_nodes[room_id] as Node3D
+		if not is_instance_valid(current_room):
+			continue
 
+		var sign := current_room.get_node_or_null("NextRoomSign") as Label3D
+		if not is_instance_valid(sign):
+			continue
+
+		var next_room := room_nodes.get(int(room_id) + 1) as Node3D
+
+		if is_instance_valid(next_room):
+			var next_class := str(next_room.get_meta("room_type_name", "Unknown"))
+			sign.text = "Next room: " + next_class
+		else:
+			sign.text = "Next room: Unknown"
 func _create_person(parent: Node3D, pos: Vector3, typ: Dictionary, n: int, idx: int) -> Dictionary:
 	var person_root := Node3D.new()
 	person_root.position = pos
@@ -1470,7 +1488,6 @@ func _report_punch_witnesses(victim: Dictionary) -> void:
 		if bool(person.get("sleepy", false)):
 			continue
 
-		# Count attentive passengers and casual watchers.
 		var is_watching := (
 			bool(person.get("looking", false))
 			or bool(person.get("idle_watch_active", false))
@@ -1480,22 +1497,21 @@ func _report_punch_witnesses(victim: Dictionary) -> void:
 		if not is_watching:
 			continue
 
-		if person.node.global_position.distance_to(player.global_position) > 9.0:
-			continue
-
-		witnesses.append(person)
+		if person.node.global_position.distance_to(player.global_position) <= 9.0:
+			witnesses.append(person)
 
 	if witnesses.is_empty():
 		return
 
-	witnesses.shuffle()
+	# 50% chance that a witnessed incident results in a report.
+	if rng.randf() >= 0.5:
+		return
 
+	witnesses.shuffle()
 	var report_count := mini(witnesses.size(), rng.randi_range(1, 2))
 
 	for i in range(report_count):
 		_start_person_report(witnesses[i], true)
-
-
 func _on_player_left_room(previous_room: int) -> void:
 	if not bool(threatened_rooms.get(previous_room, false)):
 		return
@@ -1950,7 +1966,6 @@ func _report_pickpocket_witness(target: Dictionary) -> void:
 		if bool(other.get("sleepy", false)):
 			continue
 
-		# Count both attentive and casual watchers.
 		var is_watching := (
 			bool(other.get("looking", false))
 			or bool(other.get("idle_watch_active", false))
@@ -1960,20 +1975,15 @@ func _report_pickpocket_witness(target: Dictionary) -> void:
 		if not is_watching:
 			continue
 
-		if float(other.get("report_timer", -1.0)) >= 0.0:
-			continue
-
 		if other.node.global_position.distance_to(player.global_position) <= 9.0:
 			watching.append(other)
 
 	if watching.is_empty():
 		return
 
-	# A qualifying witness always reports.
-	watching.shuffle()
-	_start_person_report(watching[0], true)
-
-
+	if rng.randf() < 0.5:
+		watching.shuffle()
+		_start_person_report(watching[0], true)
 func _take_item(item: String) -> void:
 	if inventory.size() >= SLOT_COUNT:
 		_say("Inventory full. Open I to make room.")
@@ -1995,6 +2005,7 @@ func _take_cash() -> void:
 	if search_cash > 0:
 		_report_pickpocket_witness(selected_person)
 		_mark_suspicious_action(0.5)
+		_report_pickpocket_witness(selected_person)
 
 	money += search_cash
 	selected_person.cash = 0
