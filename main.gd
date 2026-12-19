@@ -1410,22 +1410,43 @@ func _make_person_fall(victim: Node3D) -> void:
 	fall.tween_interval(0.7)
 	fall.tween_callback(victim.queue_free)
 
+
 func _report_punch_witnesses(victim: Dictionary) -> void:
 	var victim_room := int(victim.get("room", room_index))
 	var witnesses: Array[Dictionary] = []
+
 	for person in people:
 		if person == victim or not is_instance_valid(person.get("node")):
 			continue
-		if int(person.get("room", -999)) != victim_room or bool(person.get("sleepy",false)):
+
+		if int(person.get("room", -999)) != victim_room:
 			continue
-		if not bool(person.get("looking",false)):
+
+		if bool(person.get("sleepy", false)):
 			continue
-		if person.node.global_position.distance_to(player.global_position) <= 9.0:
-			witnesses.append(person)
+
+		# Count attentive passengers and casual watchers.
+		var is_watching := (
+			bool(person.get("looking", false))
+			or bool(person.get("idle_watch_active", false))
+			or bool(person.get("idle_look_active", false))
+		)
+
+		if not is_watching:
+			continue
+
+		if person.node.global_position.distance_to(player.global_position) > 9.0:
+			continue
+
+		witnesses.append(person)
+
 	if witnesses.is_empty():
 		return
+
 	witnesses.shuffle()
+
 	var report_count := mini(witnesses.size(), rng.randi_range(1, 2))
+
 	for i in range(report_count):
 		_start_person_report(witnesses[i], true)
 
@@ -1867,47 +1888,76 @@ func _open_search(p: Dictionary, count_notice := true) -> void:
 	leave.size = Vector2(225,42)
 	leave.pressed.connect(_close_search)
 	search_panel.add_child(leave)
-	if count_notice and not gun_out and not bool(p.sleepy):
-		_report_pickpocket_witness(p)
+
+
 
 
 func _report_pickpocket_witness(target: Dictionary) -> void:
 	var watching: Array[Dictionary] = []
+
 	for other in people:
 		if other == target or not is_instance_valid(other.get("node")):
 			continue
-		if int(other.get("room", -999)) != room_index or bool(other.get("sleepy", false)):
+
+		if int(other.get("room", -999)) != room_index:
 			continue
-		if not bool(other.get("looking", false)):
+
+		if bool(other.get("sleepy", false)):
 			continue
+
+		# Count both attentive and casual watchers.
+		var is_watching := (
+			bool(other.get("looking", false))
+			or bool(other.get("idle_watch_active", false))
+			or bool(other.get("idle_look_active", false))
+		)
+
+		if not is_watching:
+			continue
+
+		if float(other.get("report_timer", -1.0)) >= 0.0:
+			continue
+
 		if other.node.global_position.distance_to(player.global_position) <= 9.0:
 			watching.append(other)
+
 	if watching.is_empty():
 		return
-	# A watching passenger has a 50/50 chance to report the pickpocketing.
-	if rng.randf() < 0.5:
-		watching.shuffle()
-		_start_person_report(watching[0], true)
+
+	# A qualifying witness always reports.
+	watching.shuffle()
+	_start_person_report(watching[0], true)
+
 
 func _take_item(item: String) -> void:
-	if inventory.size()>=SLOT_COUNT:
+	if inventory.size() >= SLOT_COUNT:
 		_say("Inventory full. Open I to make room.")
 		return
+
+	_report_pickpocket_witness(selected_person)
 	_mark_suspicious_action(0.5)
+
 	inventory.append(item)
 	search_items.erase(item)
 	selected_person.contents.erase(item)
-	_say("Added "+item+" to your inventory.")
+
+	_say("Added " + item + " to your inventory.")
 	_refresh_search()
+
+
 
 func _take_cash() -> void:
 	if search_cash > 0:
+		_report_pickpocket_witness(selected_person)
 		_mark_suspicious_action(0.5)
+
 	money += search_cash
 	selected_person.cash = 0
 	search_cash = 0
+
 	_say("Collected the cash.")
 	_refresh_search()
+
 
 func _refresh_search() -> void:
 	if is_instance_valid(search_panel): search_panel.queue_free()
@@ -2068,3 +2118,4 @@ func _add_key(action: String, key: Key) -> void:
 	var ev:=InputEventKey.new()
 	ev.physical_keycode=key
 	InputMap.action_add_event(action,ev)
+
