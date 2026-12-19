@@ -17,6 +17,18 @@ var cam: Camera3D
 var is_sitting := false
 var sitting_seat_index := -1
 var seats: Array[Dictionary] = []
+const WORK_SUIT_COLORS := {
+	"Navy": Color(0.08, 0.16, 0.38),
+	"Red": Color(0.72, 0.10, 0.12),
+	"Green": Color(0.12, 0.38, 0.20),
+	"White": Color(0.88, 0.88, 0.82),
+	"Black": Color(0.035, 0.04, 0.055),
+	"Purple": Color(0.38, 0.16, 0.55),
+	"Orange": Color(0.92, 0.36, 0.08),
+	"Teal": Color(0.05, 0.48, 0.48),
+	"Gray": Color(0.38, 0.40, 0.44),
+	"Yellow": Color(0.85, 0.68, 0.12)
+}
 var gun_cock_audio: AudioStreamPlayer
 var shoot_audio: AudioStreamPlayer
 var train_audio: AudioStreamPlayer
@@ -47,7 +59,7 @@ var room_index := 0
 var current_room_type: Dictionary
 var room_nodes: Dictionary = {}
 var people: Array[Dictionary] = []
-var inventory: Array[String] = ["Hands", "Pocket viewer", "Work suit"]
+var inventory: Array[String] = ["Hands", "Pocket viewer"]
 var selected_slot := 0
 var selected_item := "Hands"
 var money := 0
@@ -681,6 +693,11 @@ func _create_person(parent: Node3D, pos: Vector3, typ: Dictionary, n: int, idx: 
 		contents.append("Pocket camera")
 	if typ.value >= 4 and rng.randf() < 0.3:
 		contents.append("Noise puck")
+	# Rare colored work suit.
+	if rng.randf() < 0.04:
+		var suit_colors: Array = WORK_SUIT_COLORS.keys()
+		var suit_color: String = str(suit_colors[rng.randi_range(0, suit_colors.size() - 1)])
+		contents.append("Work suit: " + suit_color)
 
 	return {
 		"node": person_root,
@@ -709,6 +726,34 @@ func _create_person(parent: Node3D, pos: Vector3, typ: Dictionary, n: int, idx: 
 		"weapon_node": null,
 		"hostile_triggered": false
 	}
+	
+	
+func _equip_work_suit(item: String) -> void:
+	var suit_name := item.trim_prefix("Work suit: ")
+
+	if not WORK_SUIT_COLORS.has(suit_name):
+		_say("Unknown work suit color.")
+		return
+
+	var suit_color: Color = WORK_SUIT_COLORS[suit_name]
+
+	work_suit_equipped = true
+
+	if is_instance_valid(work_suit_visual):
+		work_suit_visual.visible = true
+		_apply_suit_color(work_suit_visual, suit_color)
+
+	_say("%s work suit equipped!" % suit_name)
+
+
+func _apply_suit_color(node: Node, suit_color: Color) -> void:
+	if node is MeshInstance3D:
+		var suit_material := mat(suit_color, 0.72)
+		(node as MeshInstance3D).material_override = suit_material
+
+	for child in node.get_children():
+		_apply_suit_color(child, suit_color)
+
 func _random_name() -> String:
 	var names := ["Alex","Jordan","Morgan","Casey","Riley","Taylor","Jamie","Sam","Avery","Cameron","Drew","Quinn","Robin","Sky"]
 	return names[rng.randi_range(0,names.size()-1)]
@@ -2031,46 +2076,40 @@ func _use_selected_item() -> void:
 		return
 	_use_gadget()
 
+
 func _use_gadget() -> void:
+	if selected_item.begins_with("Work suit: "):
+		_equip_work_suit(selected_item)
+
+		if inventory.is_empty():
+			selected_slot = -1
+			selected_item = ""
+		elif not inventory.has(selected_item):
+			selected_slot = clampi(selected_slot, 0, inventory.size() - 1)
+			selected_item = inventory[selected_slot]
+		return
+
 	match selected_item:
 		"Noise puck":
 			for person in people:
-				if is_instance_valid(person.get("node")) and absf(person.node.global_position.z-player.global_position.z)<14.0:
+				if is_instance_valid(person.get("node")) and absf(person.node.global_position.z - player.global_position.z) < 14.0:
 					person.looking = true
+
 			inventory.erase("Noise puck")
 			_say("The noise puck draws nearby passengers' attention.")
+
 		"Pocket viewer":
 			camera_gadget_count += 1
 			_say("Pocket viewer: no remote cameras placed yet.")
+
 		"Service pass":
 			rating = maxf(0.0, rating - 1.0)
 			inventory.erase("Service pass")
 			_say("The service pass helps you blend in. Suspicion reduced.")
-		"Work suit":
-			if work_suit_equipped:
-				_say("You are already wearing the work suit.")
-			else:
-				var witnessed := false
-				for person in people:
-					if not is_instance_valid(person.get("node")):
-						continue
-					if int(person.get("room", -1)) != room_index or bool(person.get("sleepy", false)):
-						continue
-					if bool(person.get("looking", false)) and person.node.global_position.distance_to(player.global_position) <= 9.0:
-						witnessed = true
-						break
-				work_suit_equipped = true
-				if is_instance_valid(work_suit_visual):
-					work_suit_visual.visible = true
-				if witnessed:
-					rating = minf(5.0, rating + 0.5)
-					_say("Someone saw you change! Suspicion increased by 0.5.")
-				else:
-					rating = 0.0
-					_say("Work suit equipped. Suspicion cleared.")
-				inventory.erase("Work suit")
+
 		_:
 			_say("%s can't be used right now." % selected_item)
+
 	if inventory.is_empty():
 		selected_slot = -1
 		selected_item = ""
@@ -2118,4 +2157,3 @@ func _add_key(action: String, key: Key) -> void:
 	var ev:=InputEventKey.new()
 	ev.physical_keycode=key
 	InputMap.action_add_event(action,ev)
-
