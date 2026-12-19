@@ -12,13 +12,20 @@ const ROOM_TYPES := [
 	{"name":"Royal Suite", "weight":2, "value":6, "cash":[250,650], "loot":["Antique watch","Rare jewel","Luxury timepiece","Collector coin"]}
 ]
 const SLOT_COUNT := 10
-const PASSENGER_SCENE: PackedScene = preload("res://passenger.tscn")
-const SEAT_SCENE: PackedScene = preload("res://seat.tscn")
-const PLAYER_GUN_SCENE: PackedScene = preload("res://player_gun.tscn")
-const ENEMY_GUN_SCENE: PackedScene = preload("res://enemy_gun.tscn")
-const STAFF_SCENE: PackedScene = preload("res://train_staff.tscn")
 var player: CharacterBody3D
+var player_collision: CollisionShape3D
 var cam: Camera3D
+var is_sitting := false
+var sitting_seat_index := -1
+var seats: Array[Dictionary] = []
+var gun_cock_audio: AudioStreamPlayer
+var shoot_audio: AudioStreamPlayer
+var train_audio: AudioStreamPlayer
+var punch_audio: AudioStreamPlayer
+var suspicion_idle_time := 0.0
+var shots_heard_timer := 0.0
+const SUSPICION_DECAY_DELAY := 12.0
+const SUSPICION_DECAY_RATE := 0.12
 var gun_model: Node3D
 var gun_out := false
 var world_env: WorldEnvironment
@@ -33,6 +40,7 @@ var status_label: Label
 var room_label: Label
 var alert_label: Label
 var interaction_label: Label
+var seat_interaction_label: Label
 var reticle_label: Label
 var damage_label: Label
 var damage_flash_time := 0.0
@@ -79,6 +87,7 @@ var shot_position := Vector3.ZERO
 func _ready() -> void:
 	rng.randomize()
 	_setup_input_actions()
+	_setup_audio()
 	_setup_environment()
 	_build_train_shell()
 	_create_player()
@@ -88,6 +97,25 @@ func _ready() -> void:
 	_ensure_rooms()
 	_show_menu()
 	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+
+func _setup_audio() -> void:
+	gun_cock_audio = find_child("Gun_Cock", true, false) as AudioStreamPlayer
+	shoot_audio = find_child("Shoot", true, false) as AudioStreamPlayer
+	train_audio = find_child("Train", true, false) as AudioStreamPlayer
+	punch_audio = find_child("Punch", true, false) as AudioStreamPlayer
+	if is_instance_valid(train_audio) and train_audio.stream != null:
+		if not train_audio.finished.is_connected(_on_train_audio_finished):
+			train_audio.finished.connect(_on_train_audio_finished)
+		train_audio.play()
+
+func _on_train_audio_finished() -> void:
+	if is_instance_valid(train_audio) and train_audio.stream != null:
+		train_audio.play()
+
+func _play_sound(audio: AudioStreamPlayer) -> void:
+	if is_instance_valid(audio) and audio.stream != null:
+		audio.stop()
+		audio.play()
 
 func _setup_environment() -> void:
 	var env := Environment.new()
@@ -153,6 +181,7 @@ func _create_player() -> void:
 	player.position = Vector3(0,1.05,2.5)
 	add_child(player)
 	var col := CollisionShape3D.new()
+	player_collision = col
 	var capsule := CapsuleShape3D.new()
 	capsule.radius = 0.34
 	capsule.height = 1.8
@@ -170,14 +199,25 @@ func _create_player() -> void:
 		work_suit_visual.visible = false
 
 	# Simple first-person pistol prop, hidden until right mouse is held.
-	gun_model = PLAYER_GUN_SCENE.instantiate() as Node3D
+	gun_model = Node3D.new()
 	gun_model.name = "PistolView"
 	cam.add_child(gun_model)
-	for gun_part in gun_model.get_children():
-		if gun_part is MeshInstance3D:
-			(gun_part as MeshInstance3D).material_override = mat(Color(0.012,0.014,0.018),0.72,0.0)
-	gun_model.visible = false
 	_create_fist_model()
+	var grip := MeshInstance3D.new()
+	var grip_mesh := BoxMesh.new()
+	grip_mesh.size = Vector3(0.12, 0.22, 0.16)
+	grip.mesh = grip_mesh
+	grip.position = Vector3(0.24, -0.25, -0.48)
+	grip.material_override = mat(Color(0.012, 0.014, 0.018),0.72,0.0)
+	gun_model.add_child(grip)
+	var barrel := MeshInstance3D.new()
+	var barrel_mesh := BoxMesh.new()
+	barrel_mesh.size = Vector3(0.11, 0.10, 0.34)
+	barrel.mesh = barrel_mesh
+	barrel.position = Vector3(0.24, -0.17, -0.68)
+	barrel.material_override = mat(Color(0.018, 0.020, 0.024), 0.72, 0.0)
+	gun_model.add_child(barrel)
+	gun_model.visible = false
 
 func _build_hud() -> void:
 	hud = CanvasLayer.new()
@@ -215,15 +255,7 @@ func _build_hud() -> void:
 	popup_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	popup_label.add_theme_font_size_override("font_size",20)
 	root.add_child(popup_label)
-	interaction_label = Label.new()
-	interaction_label.set_anchors_and_offsets_preset(Control.PRESET_CENTER_BOTTOM)
-	interaction_label.position = Vector2(-260, -155)
-	interaction_label.size = Vector2(520, 42)
-	interaction_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	interaction_label.add_theme_font_size_override("font_size", 22)
-	interaction_label.add_theme_color_override("font_color", Color(1.0, 0.91, 0.62))
-	interaction_label.visible = false
-	root.add_child(interaction_label)
+	_create_interaction_labels(root)
 	damage_label = Label.new()
 	damage_label.text = "YOU'RE HIT!"
 	damage_label.set_anchors_and_offsets_preset(Control.PRESET_CENTER)
@@ -266,7 +298,38 @@ func _resize_hud() -> void:
 	hud_root.scale = Vector2.ONE * hud_scale
 	hud_root.size = Vector2(1280, 720)
 	hud_root.position = (viewport_size - Vector2(1280, 720) * hud_scale) * 0.5
+func _create_interaction_labels(root: Control) -> void:
+	# BAG prompt — upper label.
+	interaction_label = Label.new()
+	interaction_label.set_anchors_and_offsets_preset(Control.PRESET_CENTER_BOTTOM)
+	interaction_label.position = Vector2(-260, -155)
+	interaction_label.size = Vector2(520, 38)
+	interaction_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	interaction_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	interaction_label.add_theme_font_size_override("font_size", 22)
+	interaction_label.add_theme_color_override("font_color", Color(1.0, 0.91, 0.62))
+	interaction_label.add_theme_color_override("font_shadow_color", Color(0.0, 0.0, 0.0, 1.0))
+	interaction_label.add_theme_constant_override("shadow_offset_x", 2)
+	interaction_label.add_theme_constant_override("shadow_offset_y", 2)
+	interaction_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	interaction_label.visible = false
+	root.add_child(interaction_label)
 
+	# SEAT prompt — separate label directly underneath.
+	seat_interaction_label = Label.new()
+	seat_interaction_label.set_anchors_and_offsets_preset(Control.PRESET_CENTER_BOTTOM)
+	seat_interaction_label.position = Vector2(-260, -119)
+	seat_interaction_label.size = Vector2(520, 34)
+	seat_interaction_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	seat_interaction_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	seat_interaction_label.add_theme_font_size_override("font_size", 18)
+	seat_interaction_label.add_theme_color_override("font_color", Color(0.75, 0.88, 1.0))
+	seat_interaction_label.add_theme_color_override("font_shadow_color", Color(0.0, 0.0, 0.0, 1.0))
+	seat_interaction_label.add_theme_constant_override("shadow_offset_x", 2)
+	seat_interaction_label.add_theme_constant_override("shadow_offset_y", 2)
+	seat_interaction_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	seat_interaction_label.visible = false
+	root.add_child(seat_interaction_label)
 func _make_panel(title_text: String, size: Vector2) -> Panel:
 	var p := Panel.new()
 	p.size = size
@@ -383,23 +446,18 @@ func _generate_room(idx: int, typ: Dictionary) -> void:
 	var seat_color: Color = seat_colors[
 		clampi(int(typ.value) - 1, 0, seat_colors.size() - 1)
 	]
+	var room_seat_indices: Array[int] = []
 	for side in [-1,1]:
 		for z in [-4.3,-1.3,1.7,4.7]:
 			var x: float = float(side) * 2.65
-			var seat_instance := SEAT_SCENE.instantiate() as Node3D
-			seat_instance.name = "Seat"
-			seat_instance.position = Vector3(x,0.0,z)
-			root.add_child(seat_instance)
-			var seat_visual := seat_instance.get_node_or_null("Cushion") as MeshInstance3D
-			var seat_back := seat_instance.get_node_or_null("SeatBack") as MeshInstance3D
-			if seat_visual != null:
-				seat_visual.material_override = mat(seat_color)
-			if seat_back != null:
-				seat_back.material_override = mat(seat_color)
-			for leg_name in ["LegFL", "LegFR", "LegBL", "LegBR"]:
-				var leg_visual := seat_instance.get_node_or_null(leg_name) as MeshInstance3D
-				if leg_visual != null:
-					leg_visual.material_override = mat(Color(0.16,0.17,0.19))
+			var seat_id := seats.size()
+			seats.append({"room":idx,"position":root.to_global(Vector3(x,0.76,z)),"occupied":false})
+			room_seat_indices.append(seat_id)
+			solid_box(root,Vector3(x,0.65,z),Vector3(1.45,0.22,1.35),seat_color,"Seat")
+			for leg_x in [-0.58, 0.58]:
+				for leg_z in [-0.52, 0.52]:
+					solid_box(root, Vector3(x + leg_x, 0.27, z + leg_z), Vector3(0.09, 0.54, 0.09), Color(0.16, 0.17, 0.19), "SeatLeg")
+			solid_box(root,Vector3(x,1.25,z-0.48),Vector3(1.45,1.05,0.22),seat_color,"SeatBack")
 			var table_x := float(side) * 1.35
 			solid_box(root,Vector3(table_x,0.9,z),Vector3(0.8,0.08,0.8),Color(0.36,0.27,0.19),"Table")
 			for leg_x in [-0.32,0.32]:
@@ -415,13 +473,22 @@ func _generate_room(idx: int, typ: Dictionary) -> void:
 	var count := 0 if (idx > 0 and rng.randf() < 0.22) else rng.randi_range(3,7)
 	var local_people: Array[Dictionary] = []
 	var seat_positions: Array[Vector2] = []
-	for seat_z in [-4.3, -1.3, 1.7, 4.7]:
-		seat_positions.append(Vector2(-2.65, seat_z))
-		seat_positions.append(Vector2(2.65, seat_z))
+	for side in [-1,1]:
+		for seat_z in [-4.3, -1.3, 1.7, 4.7]:
+			seat_positions.append(Vector2(float(side) * 2.65, seat_z))
 	seat_positions.shuffle()
 	for n in range(count):
 		var seat_pos: Vector2 = seat_positions[n]
 		var person := _create_person(root,Vector3(seat_pos.x,0.76,seat_pos.y),typ,n,idx)
+		var person_seat_position := root.to_global(Vector3(seat_pos.x,0.76,seat_pos.y))
+		var seat_id := -1
+		for candidate_id in room_seat_indices:
+			if seats[candidate_id].position.distance_to(person_seat_position) < 0.01:
+				seat_id = candidate_id
+				break
+		if seat_id >= 0:
+			seats[seat_id]["occupied"] = true
+			person["seat_index"] = seat_id
 		local_people.append(person)
 	people.append_array(local_people)
 	_build_outside(root,idx)
@@ -438,49 +505,90 @@ func _create_person(parent: Node3D, pos: Vector3, typ: Dictionary, n: int, idx: 
 		Color(0.91, 0.88, 0.75), Color(0.52, 0.56, 0.86)
 	]
 	var bean_color: Color = colors[rng.randi_range(0, colors.size() - 1)]
-	var person_root := PASSENGER_SCENE.instantiate() as Node3D
-	person_root.name = "Passenger_%s" % _random_name()
-	person_root.position = pos
-	person_root.rotation.y = PI * 0.5 if pos.x < 0.0 else -PI * 0.5
-	parent.add_child(person_root)
-	var head_pivot := person_root.get_node("HeadPivot") as Node3D
-	var head := head_pivot.get_node("Head") as MeshInstance3D
-	var mouth := head_pivot.get_node("Mouth") as MeshInstance3D
-	for visual_name in ["Body", "Head"]:
-		var visual := person_root.get_node_or_null(visual_name) as MeshInstance3D
-		if visual != null:
-			visual.material_override = mat(bean_color,0.55)
-	for arm_name in ["LeftArm", "RightArm"]:
-		var arm_visual := person_root.get_node_or_null(arm_name) as MeshInstance3D
-		if arm_visual != null:
-			arm_visual.material_override = mat(bean_color.darkened(0.12))
-	for face_part_name in ["EyeLeft", "EyeRight", "Mouth"]:
-		var face_part := head_pivot.get_node_or_null(face_part_name) as MeshInstance3D
-		if face_part != null:
-			face_part.material_override = mat(Color(0.035,0.035,0.045),0.35)
-	for foot_name in ["LeftFoot", "RightFoot"]:
-		var foot_visual := person_root.get_node_or_null(foot_name) as MeshInstance3D
-		if foot_visual != null:
-			foot_visual.material_override = mat(Color(0.12,0.13,0.16))
-	var expression := rng.randi_range(0,3)
+
+	# Normal 3D shading; head and body share the same material.
+	var person_material := mat(bean_color, 0.72)
+
+	var body := MeshInstance3D.new()
+	var body_mesh := SphereMesh.new()
+	body_mesh.radius = 0.39
+	body_mesh.height = 0.88
+	body.mesh = body_mesh
+	body.position = Vector3(0, 0.40, 0.02)
+	body.scale = Vector3(0.92, 0.88, 0.82)
+	body.material_override = person_material
+	person_root.add_child(body)
+
+	var head_pivot := Node3D.new()
+	head_pivot.name = "HeadPivot"
+	head_pivot.position = Vector3(0, 0.73, 0.0)
+	person_root.add_child(head_pivot)
+
+	# No black outline mesh.
+	var head := MeshInstance3D.new()
+	var head_mesh := SphereMesh.new()
+	head_mesh.radius = 0.30
+	head_mesh.height = 0.66
+	head.mesh = head_mesh
+	head.scale = Vector3(0.98, 1.0, 0.88)
+	head.material_override = person_material
+	head_pivot.add_child(head)
+
+	var face_material := mat(Color(0.035, 0.035, 0.045), 0.35)
+	for eye_x in [-0.105, 0.105]:
+		var eye := MeshInstance3D.new()
+		var eye_mesh := SphereMesh.new()
+		eye_mesh.radius = 0.045
+		eye_mesh.height = 0.09
+		eye.mesh = eye_mesh
+		eye.position = Vector3(eye_x, 0.045, -0.255)
+		eye.material_override = face_material
+		head_pivot.add_child(eye)
+
+	var expression := rng.randi_range(0, 3)
+	var mouth := MeshInstance3D.new()
 	var mouth_mesh := BoxMesh.new()
-	mouth_mesh.size = Vector3(0.075,0.09,0.035) if expression == 3 else Vector3(0.16,0.028,0.03)
+	mouth_mesh.size = Vector3(0.075, 0.09, 0.035) if expression == 3 else Vector3(0.16, 0.028, 0.03)
 	mouth.mesh = mouth_mesh
+	mouth.position = Vector3(0, -0.075, -0.27)
+	mouth.material_override = face_material
 	if expression == 2:
 		mouth.rotation.z = PI
+	head_pivot.add_child(mouth)
+
+	for arm_x in [-0.39, 0.39]:
+		var arm := MeshInstance3D.new()
+		var arm_mesh := CapsuleMesh.new()
+		arm_mesh.radius = 0.075
+		arm_mesh.height = 0.42
+		arm.mesh = arm_mesh
+		arm.name = "LeftArm" if arm_x < 0.0 else "RightArm"
+		arm.position = Vector3(arm_x, 0.32, -0.02)
+		arm.rotation.z = -0.55 if arm_x < 0.0 else 0.55
+		arm.material_override = mat(bean_color.darkened(0.12))
+		person_root.add_child(arm)
+
+	for foot_x in [-0.19, 0.19]:
+		var foot := MeshInstance3D.new()
+		var foot_mesh := SphereMesh.new()
+		foot_mesh.radius = 0.14
+		foot_mesh.height = 0.20
+		foot.mesh = foot_mesh
+		foot.position = Vector3(foot_x, 0.07, -0.42)
+		foot.scale = Vector3(1.0, 0.65, 1.3)
+		foot.material_override = mat(Color(0.12, 0.13, 0.16))
+		person_root.add_child(foot)
+
 	var bag_name := "Backpack" if typ.value <= 3 else ("Suitcase" if typ.value >= 5 else "Duffle bag")
-	var bag_color := Color(0.12,0.15,0.18) if bag_name == "Backpack" else (Color(0.38,0.27,0.16) if bag_name == "Duffle bag" else Color(0.34,0.36,0.40))
-	var bag_visual := person_root.get_node_or_null("PassengerBag") as MeshInstance3D
-	if bag_visual != null:
-		bag_visual.name = bag_name
-		bag_visual.material_override = mat(bag_color)
+	var bag_color := Color(0.12, 0.15, 0.18) if bag_name == "Backpack" else (Color(0.38, 0.27, 0.16) if bag_name == "Duffle bag" else Color(0.34, 0.36, 0.40))
+	box(person_root, Vector3(0.68, 0.25, 0.28), Vector3(0.42, 0.48, 0.28), bag_color, bag_name)
 
 	var cash_range: Array = typ.cash
-	var cash := rng.randi_range(int(cash_range[0]),int(cash_range[1]))
+	var cash := rng.randi_range(int(cash_range[0]), int(cash_range[1]))
 	var loot: Array = typ.loot.duplicate()
 	loot.shuffle()
 	var contents: Array[String] = []
-	for i in range(rng.randi_range(1,3)):
+	for i in range(rng.randi_range(1, 3)):
 		contents.append(str(loot[i]))
 	if typ.value >= 3 and rng.randf() < 0.35:
 		contents.append("Pocket camera")
@@ -488,32 +596,32 @@ func _create_person(parent: Node3D, pos: Vector3, typ: Dictionary, n: int, idx: 
 		contents.append("Noise puck")
 
 	return {
-		"node":person_root,
-		"head":head_pivot,
-		"mouth":mouth,
-		"health":100,
-		"name":_random_name(),
-		"cash":cash,
-		"contents":contents,
-		"tier":int(typ.value),
-		"alert":false,
-		"looking":false,
-		"sleepy":false,
-		"bag":bag_name,
-		"room":idx,
-		"last_look":rng.randf_range(3.0,7.0),
-		"report_timer":-1.0,
-		"phone_node":null,
-		"call_marker":null,
-		"phone_arm":null,
-		"phone_arm_original_position":Vector3.ZERO,
-		"phone_arm_original_rotation":Vector3.ZERO,
-		"armed_timer":-1.0,
-		"armed_fired":false,
-		"weapon_node":null,
-		"hostile_triggered":false
+		"node": person_root,
+		"head": head_pivot,
+		"mouth": mouth,
+		"health": 100,
+		"name": _random_name(),
+		"cash": cash,
+		"contents": contents,
+		"tier": int(typ.value),
+		"alert": false,
+		"looking": false,
+		"sleepy": false,
+		"bag": bag_name,
+		"room": idx,
+		"seat_index": -1,
+		"last_look": rng.randf_range(3.0, 7.0),
+		"report_timer": -1.0,
+		"phone_node": null,
+		"call_label": null,
+		"phone_arm": null,
+		"phone_arm_original_position": Vector3.ZERO,
+		"phone_arm_original_rotation": Vector3.ZERO,
+		"armed_timer": -1.0,
+		"armed_fired": false,
+		"weapon_node": null,
+		"hostile_triggered": false
 	}
-
 func _random_name() -> String:
 	var names := ["Alex","Jordan","Morgan","Casey","Riley","Taylor","Jamie","Sam","Avery","Cameron","Drew","Quinn","Robin","Sky"]
 	return names[rng.randi_range(0,names.size()-1)]
@@ -557,10 +665,16 @@ func _process(delta: float) -> void:
 	if is_instance_valid(damage_label):
 		damage_label.visible = damage_flash_time > 0.0
 	speaker_cooldown = maxf(0,speaker_cooldown-delta)
+	if shots_heard_timer > 0.0:
+		shots_heard_timer = maxf(0.0,shots_heard_timer-delta)
+		shots_fired = shots_heard_timer > 0.0
+	if not menu_open and not game_over:
+		_update_suspicion_decay(delta)
 	if message_time <= 0: popup_label.text = ""
 	if alert_time <= 0: alert_label.text = ""
 	if menu_open or search_open or inventory_open or game_over:
 		interaction_label.visible = false
+		seat_interaction_label.visible = false
 		return
 	_update_interaction_prompt()
 	_animate_train(delta)
@@ -572,9 +686,38 @@ func _process(delta: float) -> void:
 		speaker_cooldown = 28.0
 		_say("Everyone looks over.")
 
+func _mark_suspicious_action(amount: float = 0.0) -> void:
+	# Actions alone do not increase suspicion.
+	# Suspicion increases only when a passenger completes a report.
+	suspicion_idle_time = 0.0
+
+func _update_suspicion_decay(delta: float) -> void:
+	if rating <= 0.0:
+		rating = 0.0
+		suspicion_idle_time = 0.0
+		if not security_units.is_empty():
+			_dismiss_security()
+		return
+	suspicion_idle_time += delta
+	if suspicion_idle_time >= SUSPICION_DECAY_DELAY:
+		rating = maxf(0.0,rating - SUSPICION_DECAY_RATE * delta)
+		if rating <= 0.001:
+			rating = 0.0
+			_dismiss_security()
+
+func _dismiss_security() -> void:
+	for unit in security_units:
+		var guard := unit.get("node") as Node3D
+		if is_instance_valid(guard):
+			guard.queue_free()
+	security_units.clear()
+	security_dispatched = false
+	security_spawn_pending = false
+
 func _animate_train(delta: float) -> void:
 	bob_time += delta
-	player.position.y = 1.05 + sin(time_passed*8.0)*0.035 + sin(time_passed*13.0)*0.012
+	if not is_sitting:
+		player.position.y = 1.05 + sin(time_passed*8.0)*0.035 + sin(time_passed*13.0)*0.012
 	cam.rotation.z = sin(time_passed*3.2)*0.008
 	cam.rotation.x += sin(time_passed*7.0)*0.00035
 	# The train keeps moving, so cycle the exterior trees past the windows.
@@ -590,6 +733,7 @@ func _update_people(delta: float) -> void:
 	for p in people:
 		if not is_instance_valid(p.node):
 			continue
+
 		var head: Node3D = p.head
 		var same_room := int(p.room) == room_index
 		var distance: float = p.node.global_position.distance_to(player.global_position)
@@ -598,34 +742,40 @@ func _update_people(delta: float) -> void:
 		if is_instance_valid(p.get("mouth")):
 			mouth_mesh = p["mouth"].mesh as BoxMesh
 		if mouth_mesh != null:
-			mouth_mesh.size = Vector3(0.075,0.09,0.035) if gun_out else Vector3(0.16,0.028,0.03)
-		if gun_out and is_instance_valid(head):
-			head.look_at(player.global_position + Vector3(0.0,0.7,0.0),Vector3.UP)
+			mouth_mesh.size = Vector3(0.075, 0.09, 0.035) if gun_out else Vector3(0.16, 0.028, 0.03)
+
+		var attention_chance := 0.0
+		if rating >= 2.0 and rating < 3.0:
+			attention_chance = 0.15 + (rating - 2.0) * 0.30
+		elif rating >= 3.0 and rating < 4.0:
+			attention_chance = 0.45 + (rating - 3.0) * 0.40
+		elif rating >= 4.0:
+			attention_chance = 0.85 + (rating - 4.0) * 0.15
+
+		if not same_room:
+			p.looking = false
+		elif gun_out or shots_fired:
 			p.looking = true
-		if rating >= 4.0 and same_room and distance < 8.0 and not bool(p.hostile_triggered):
-			p.hostile_triggered = true
-			_start_person_report(p)
-		if shots_fired:
-			p.looking = true
-			if is_instance_valid(head):
-				var target := player.global_position + Vector3(0.0,0.7,0.0)
-				head.look_at(target,Vector3.UP)
+		elif rating < 2.0:
+			p.looking = false
 		else:
 			p.last_look = float(p.last_look) - delta
 			if p.last_look <= 0.0:
-				p.last_look = rng.randf_range(3.0,7.0)
-				p.looking = rng.randf() < 0.45
-			if is_instance_valid(head):
-				if p.looking and distance < 12.0:
-					head.look_at(player.global_position + Vector3(0.0,0.7,0.0),Vector3.UP)
-				else:
-					head.rotation.y = lerp_angle(head.rotation.y,0.0,delta*1.8)
+				p.last_look = rng.randf_range(3.0, 5.5)
+				p.looking = rng.randf() < attention_chance
 
-		# A phone call keeps progressing after the player leaves the carriage.
-		# If the player returns close enough, E can interrupt it; walking away cannot.
+		if is_instance_valid(head):
+			if p.looking and same_room and distance < 12.0:
+				head.look_at(player.global_position + Vector3(0.0, 0.7, 0.0), Vector3.UP)
+			else:
+				head.rotation.y = lerp_angle(head.rotation.y, 0.0, delta * 1.8)
+
+		if rating >= 4.0 and same_room and distance < 8.0 and bool(p.looking) and not bool(p.hostile_triggered):
+			p.hostile_triggered = true
+			_start_person_report(p)
+
+		# Reports keep progressing even if you leave the room or pull out your gun.
 		if float(p.report_timer) >= 0.0:
-			# A call remains active even if the player returns from another car
-			# or has the pistol out. Only pressing E close to the caller interrupts it.
 			p.report_timer = maxf(0.0, float(p.report_timer) - delta)
 			_update_report_phone(p)
 			if float(p.report_timer) <= 0.0:
@@ -640,17 +790,19 @@ func _update_people(delta: float) -> void:
 			continue
 
 		if shots_fired and int(p.tier) >= 5 and not bool(p.armed_fired) and float(p.armed_timer) < 0.0:
-			p.armed_timer = rng.randf_range(4.5,5.8)
-			var blaster := ENEMY_GUN_SCENE.instantiate() as Node3D
+			p.armed_timer = rng.randf_range(4.5, 5.8)
+			var blaster := MeshInstance3D.new()
 			blaster.name = "PassengerBlaster"
-			blaster.position = Vector3(0.42,0.42,-0.34)
-			var enemy_gun_body := blaster.get_node_or_null("Body") as MeshInstance3D
-			if enemy_gun_body != null:
-				enemy_gun_body.material_override = mat(Color(0.012,0.014,0.018),0.72,0.0)
+			var blaster_mesh := BoxMesh.new()
+			blaster_mesh.size = Vector3(0.10, 0.09, 0.28)
+			blaster.mesh = blaster_mesh
+			blaster.position = Vector3(0.42, 0.42, -0.34)
+			blaster.material_override = mat(Color(0.012, 0.014, 0.018), 0.72, 0.0)
 			p.node.add_child(blaster)
 			p.weapon_node = blaster
+
 		if float(p.armed_timer) >= 0.0 and not bool(p.armed_fired):
-			p.armed_timer = maxf(0.0,float(p.armed_timer)-delta)
+			p.armed_timer = maxf(0.0, float(p.armed_timer) - delta)
 			if p.armed_timer <= 0.0:
 				p.armed_fired = true
 				energy = maxf(0.0, energy - 12.0)
@@ -659,22 +811,21 @@ func _update_people(delta: float) -> void:
 					_show_game_over("You were killed.")
 					return
 
-	if rating >= 4 and speaker_cooldown <= 0.0:
+	if rating >= 4.0 and speaker_cooldown <= 0.0:
 		alert_label.text = "STAFF ALERT"
 		speaker_cooldown = 28.0
-
 func _start_person_report(p: Dictionary, remote_call := false) -> void:
 	if (gun_out and not remote_call) or not is_instance_valid(p.get("node")):
 		return
 	if float(p.get("report_timer", -1.0)) >= 0.0:
 		return
-	p.report_timer = rng.randf_range(6.0, 9.0)
 
-	# Put the phone clearly in front of the passenger's face so the call is
-	# visible from the player's viewpoint instead of being hidden inside the body.
+	p.report_timer = rng.randf_range(2.5, 4.0)
+
 	var phone := Node3D.new()
 	phone.name = "ReportingPhone"
 	phone.position = Vector3(0.34, 1.13, -0.38)
+	p.node.add_child(phone)
 
 	var phone_body := MeshInstance3D.new()
 	var phone_mesh := BoxMesh.new()
@@ -682,6 +833,7 @@ func _start_person_report(p: Dictionary, remote_call := false) -> void:
 	phone_body.mesh = phone_mesh
 	phone_body.material_override = mat(Color(0.015, 0.018, 0.025), 0.28)
 	phone.add_child(phone_body)
+
 	var screen := MeshInstance3D.new()
 	var screen_mesh := BoxMesh.new()
 	screen_mesh.size = Vector3(0.145, 0.235, 0.012)
@@ -689,6 +841,7 @@ func _start_person_report(p: Dictionary, remote_call := false) -> void:
 	screen.position.z = -0.035
 	screen.material_override = mat(Color(0.12, 0.72, 0.95), 0.2)
 	phone.add_child(screen)
+
 	var call_dot := MeshInstance3D.new()
 	var dot_mesh := SphereMesh.new()
 	dot_mesh.radius = 0.035
@@ -698,76 +851,65 @@ func _start_person_report(p: Dictionary, remote_call := false) -> void:
 	call_dot.material_override = mat(Color(1.0, 0.08, 0.06), 0.2)
 	phone.add_child(call_dot)
 
-	# Raise the arm toward the phone. Keep the original pose so cancelling the
-	# call restores the passenger correctly.
 	var phone_arm := p.node.get_node_or_null("RightArm") as Node3D
 	if is_instance_valid(phone_arm):
 		p.phone_arm = phone_arm
 		p.phone_arm_original_position = phone_arm.position
 		p.phone_arm_original_rotation = phone_arm.rotation
+
 		var arm_tween := create_tween()
 		arm_tween.set_parallel(true)
 		arm_tween.tween_property(phone_arm, "position", Vector3(0.30, 0.78, -0.28), 0.28)
 		arm_tween.tween_property(phone_arm, "rotation:z", 0.12, 0.28)
 
+	# Separate floating label so the phone cannot hide it.
 	var label := Label3D.new()
 	label.name = "CallLabel"
 	label.text = "CALLING STAFF"
-	label.position = Vector3(0.0, 0.42, 0.0)
-	label.font_size = 28
+	label.position = Vector3(0.0, 2.05, 0.0)
+	label.font_size = 34
 	label.billboard = BaseMaterial3D.BILLBOARD_ENABLED
 	label.modulate = Color(1.0, 0.12, 0.10)
-	label.outline_size = 6
-	label.pixel_size = 0.003
-	phone.add_child(label)
-	p.node.add_child(phone)
-	var marker := Label3D.new()
-	marker.name = "CallingStaffMarker"
-	marker.text = "!  CALLING STAFF  !"
-	marker.position = Vector3(0.0,2.05,0.0)
-	marker.font_size = 34
-	marker.billboard = BaseMaterial3D.BILLBOARD_ENABLED
-	marker.modulate = Color(1.0,0.015,0.015)
-	marker.outline_size = 10
-	marker.pixel_size = 0.004
-	marker.no_depth_test = true
-	p.node.add_child(marker)
+	label.outline_size = 12
+	label.pixel_size = 0.006
+	label.no_depth_test = true
+	p.node.add_child(label)
+
 	p.phone_node = phone
-	p.call_marker = marker
+	p.call_label = label
 	p.phone_bob_time = 0.0
 
 	alert_label.text = "%s IS CALLING STAFF — RETURN TO CAR %d" % [str(p.name).to_upper(), int(p.room) + 1]
 	alert_time = 6.0
 	_say("%s is calling train staff. Go back and interrupt the call!" % str(p.name))
-
 func _update_report_phone(p: Dictionary) -> void:
-	if not is_instance_valid(p.get("phone_node")):
-		return
-	p.phone_bob_time = float(p.get("phone_bob_time", 0.0)) + get_process_delta_time()
-	var phone: Node3D = p.phone_node
-	phone.position.y = 1.13 + sin(float(p.phone_bob_time) * 7.0) * 0.035
-	var label := phone.get_node_or_null("CallLabel") as Label3D
+	if is_instance_valid(p.get("phone_node")):
+		p.phone_bob_time = float(p.get("phone_bob_time", 0.0)) + get_process_delta_time()
+		var phone: Node3D = p.phone_node
+		phone.position.y = 1.13 + sin(float(p.phone_bob_time) * 7.0) * 0.035
+
+	var label := p.get("call_label") as Label3D
 	if is_instance_valid(label):
-		label.text = "CALLING STAFF %d" % ceili(float(p.report_timer))
-	var marker := p.get("call_marker") as Label3D
-	if is_instance_valid(marker):
-		marker.visible = true
-		marker.text = "!  CALLING STAFF  %d  !" % ceili(float(p.report_timer))
+		label.text = "☎ CALLING STAFF %d" % ceili(float(p.report_timer))
 
 func _cancel_person_report(p: Dictionary) -> void:
 	p.report_timer = -1.0
-	if is_instance_valid(p.phone_node):
+
+	if is_instance_valid(p.get("phone_node")):
 		p.phone_node.queue_free()
 	p.phone_node = null
-	if is_instance_valid(p.get("call_marker")):
-		p.call_marker.queue_free()
-	p.call_marker = null
+
+	if is_instance_valid(p.get("call_label")):
+		p.call_label.queue_free()
+	p.call_label = null
+
 	if is_instance_valid(p.get("phone_arm")):
 		var phone_arm: Node3D = p.phone_arm
 		var arm_tween := create_tween()
 		arm_tween.set_parallel(true)
 		arm_tween.tween_property(phone_arm, "position", p.phone_arm_original_position, 0.18)
 		arm_tween.tween_property(phone_arm, "rotation", p.phone_arm_original_rotation, 0.18)
+
 	p.phone_arm = null
 
 func _cancel_room_reports(room_id: int) -> void:
@@ -778,72 +920,97 @@ func _cancel_room_reports(room_id: int) -> void:
 func _complete_person_report(p: Dictionary) -> void:
 	_cancel_person_report(p)
 	_notify_train_staff()
-
+	
 func _notify_train_staff() -> void:
+	# A completed passenger report is what raises suspicion.
+	rating = minf(5.0, rating + 0.5)
+	suspicion_idle_time = 0.0
+
 	_dispatch_security()
 	alert_label.text = "STAFF ALERT"
 	alert_time = 5.0
 	_say("A passenger has reported you. Train security is on the way!")
 
 func _dispatch_security() -> void:
-	rating = minf(5.0, rating + 0.5)
 	security_alert_count += 1
+
 	if not security_units.is_empty():
 		if staff_dispatch_cooldown <= 0.0:
 			for unit in security_units:
 				unit.speed = minf(6.0, float(unit.get("speed", 0.65)) + 0.55)
 			staff_dispatch_cooldown = 0.75
 		return
+
 	if security_spawn_pending or security_dispatched:
 		return
+
 	security_spawn_pending = true
 	security_dispatched = true
 	staff_dispatch_cooldown = 0.75
 	shot_room = room_index
 	shot_position = player.global_position
-	get_tree().create_timer(2.5).timeout.connect(_spawn_security_guards)
-
+	get_tree().create_timer(1.2).timeout.connect(_spawn_security_guards)
+	
 func _spawn_security_guards() -> void:
 	security_spawn_pending = false
-	if game_over or not security_units.is_empty() or not is_instance_valid(player):
+	if game_over or rating <= 0.0 or not security_units.is_empty() or not is_instance_valid(player):
+		security_dispatched = false
 		return
 	for i in range(2):
 		var spawn_global := player.global_position + Vector3((-1.0 if i == 0 else 1.0), -1.05, 10.0 + float(i) * 1.0)
-		var guard := STAFF_SCENE.instantiate() as Node3D
+		var guard_data := _create_person(self, to_local(spawn_global), ROOM_TYPES[2], i, room_index)
+		var guard: Node3D = guard_data.node
 		guard.name = "TrainStaff_%d" % i
-		guard.position = to_local(spawn_global)
-		add_child(guard)
-		for part_name in ["Body", "Head"]:
-			var staff_part := guard.get_node_or_null(part_name) as MeshInstance3D
-			if staff_part != null:
-				staff_part.material_override = mat(Color(0.10,0.20,0.34) if part_name == "Body" else Color(0.78,0.61,0.48))
-		for part_name in ["LeftArm", "RightArm"]:
-			var staff_arm := guard.get_node_or_null(part_name) as MeshInstance3D
-			if staff_arm != null:
-				staff_arm.material_override = mat(Color(0.10,0.20,0.34))
-		var badge := guard.get_node_or_null("StaffBadge") as MeshInstance3D
-		if badge != null:
-			badge.material_override = mat(Color(0.95,0.72,0.12))
+		var tag := Label3D.new()
+		tag.name = "StaffTag"
+		tag.text = "TRAIN STAFF"
+		tag.position = Vector3(0.0,1.45,0.0)
+		tag.font_size = 20
+		tag.billboard = BaseMaterial3D.BILLBOARD_ENABLED
+		tag.modulate = Color(1.0,0.82,0.32)
+		guard.add_child(tag)
 		var initial_speed := 0.65
 		security_units.append({"node":guard,"room":room_index,"speed":initial_speed})
 
 func _update_security(delta: float) -> void:
-	for unit in security_units:
-		var guard: Node3D = unit.node
+	if rating <= 0.0:
+		_dismiss_security()
+		return
+	for i in range(security_units.size() - 1, -1, -1):
+		var unit: Dictionary = security_units[i]
+		var guard := unit.get("node") as Node3D
 		if not is_instance_valid(guard):
+			security_units.remove_at(i)
 			continue
-		var target: Vector3 = player.global_position
-		var flat_target := Vector3(target.x, guard.global_position.y, target.z)
+
+		# Staff slow down as suspicion fades. Sitting below 2.5 lets them
+		# continue down the aisle instead of stopping to challenge the player.
+		var speed := 0.45 + rating * 0.72
+		var passing := is_sitting and rating < 2.5
+		if passing:
+			var pass_target := Vector3(0.0,guard.global_position.y,player.global_position.z - 7.0)
+			var pass_offset := pass_target - guard.global_position
+			if pass_offset.length() <= 0.85:
+				guard.queue_free()
+				security_units.remove_at(i)
+				continue
+			guard.global_position = guard.global_position.move_toward(pass_target,speed * delta)
+			if pass_offset.length_squared() > 0.0001:
+				guard.look_at(pass_target,Vector3.UP)
+			continue
+
+		var flat_target := Vector3(player.global_position.x,guard.global_position.y,player.global_position.z)
 		var offset := flat_target - guard.global_position
-		var speed := float(unit.get("speed", 1.6))
 		if offset.length() > 0.9:
-			guard.global_position = guard.global_position.move_toward(flat_target, speed * delta)
+			guard.global_position = guard.global_position.move_toward(flat_target,speed * delta)
 			if offset.length_squared() > 0.0001:
-				var desired_yaw := atan2(-offset.x, -offset.z)
-				guard.rotation.y = lerp_angle(guard.rotation.y, desired_yaw, minf(1.0, delta * 5.0))
+				var desired_yaw := atan2(-offset.x,-offset.z)
+				guard.rotation.y = lerp_angle(guard.rotation.y,desired_yaw,minf(1.0,delta * 5.0))
 		else:
 			_show_game_over("Train staff caught you!")
 			return
+	if security_units.is_empty():
+		security_dispatched = false
 
 func _show_game_over(reason: String) -> void:
 	if game_over:
@@ -875,6 +1042,16 @@ func _physics_process(delta: float) -> void:
 	if game_over or menu_open or search_open or inventory_open:
 		player.velocity = Vector3.ZERO
 		return
+	if is_sitting:
+		var sit_input := Vector2(
+			Input.get_action_strength("move_right")-Input.get_action_strength("move_left"),
+			Input.get_action_strength("move_back")-Input.get_action_strength("move_forward")
+		)
+		if sit_input.length() > 0.1:
+			_stand_up()
+		else:
+			player.velocity = Vector3.ZERO
+			return
 	var input_dir := Vector2(
 		Input.get_action_strength("move_right")-Input.get_action_strength("move_left"),
 		Input.get_action_strength("move_back")-Input.get_action_strength("move_forward")
@@ -894,6 +1071,7 @@ func _physics_process(delta: float) -> void:
 		room_index = calculated_room
 		_on_player_left_room(previous_room)
 		_ensure_rooms()
+		_on_player_entered_room()
 
 func _input(event: InputEvent) -> void:
 	# Do not recapture or consume clicks while the game-over panel is active.
@@ -943,6 +1121,8 @@ func _input(event: InputEvent) -> void:
 			if event.pressed:
 				if Input.mouse_mode != Input.MOUSE_MODE_CAPTURED:
 					Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
+				if not gun_out:
+					_play_sound(gun_cock_audio)
 				gun_out = true
 				gun_model.visible = true
 				threatened_rooms[room_index] = true
@@ -1003,6 +1183,8 @@ func _punch() -> void:
 			best = person
 			best_distance = along
 	if not best.is_empty():
+		_play_sound(punch_audio)
+		_mark_suspicious_action(0.5)
 		best.health = int(best.get("health",100)) - 25
 		if is_instance_valid(best.get("head")):
 			var head_node: Node3D = best.head
@@ -1015,8 +1197,14 @@ func _punch() -> void:
 		_say("You punched %s!" % str(best.name))
 		if int(best.health) <= 0:
 			_cancel_person_report(best)
+			_free_person_seat(best)
 			people.erase(best)
 			_make_person_fall(best.node)
+
+func _free_person_seat(person: Dictionary) -> void:
+	var seat_id := int(person.get("seat_index",-1))
+	if seat_id >= 0 and seat_id < seats.size():
+		seats[seat_id]["occupied"] = false
 
 func _make_person_fall(victim: Node3D) -> void:
 	if not is_instance_valid(victim):
@@ -1036,7 +1224,11 @@ func _report_punch_witnesses(victim: Dictionary) -> void:
 	for person in people:
 		if person == victim or not is_instance_valid(person.get("node")):
 			continue
-		if int(person.get("room", -999)) == victim_room and rng.randf() < 0.72:
+		if int(person.get("room", -999)) != victim_room or bool(person.get("sleepy",false)):
+			continue
+		if not bool(person.get("looking",false)):
+			continue
+		if person.node.global_position.distance_to(player.global_position) <= 9.0:
 			witnesses.append(person)
 	if witnesses.is_empty():
 		return
@@ -1053,7 +1245,7 @@ func _on_player_left_room(previous_room: int) -> void:
 	for person in people:
 		if not is_instance_valid(person.get("node")):
 			continue
-		if int(person.get("room", -999)) == previous_room and float(person.get("report_timer", -1.0)) < 0.0:
+		if int(person.get("room", -999)) == previous_room and float(person.get("report_timer", -1.0)) < 0.0 and bool(person.get("looking",false)):
 			possible_reporters.append(person)
 	if possible_reporters.is_empty():
 		return
@@ -1066,6 +1258,9 @@ func _fire_gun() -> void:
 	# The pistol is a separate weapon, not an inventory slot.
 	# A fired shot alerts every passenger, even if the shot misses.
 	shots_fired = true
+	shots_heard_timer = 8.0
+	_mark_suspicious_action()
+	_play_sound(shoot_audio)
 	shot_room = room_index
 	shot_position = player.global_position
 	for passenger in people:
@@ -1104,6 +1299,7 @@ func _fire_gun() -> void:
 	var victim_name := str(best_person.name)
 	var victim_node: Node3D = best_person.node
 	var victim_room := int(best_person.room)
+	_free_person_seat(best_person)
 	_cancel_person_report(best_person)
 	people.erase(best_person)
 	_make_person_fall(victim_node)
@@ -1145,62 +1341,221 @@ func _spawn_red_sparks(at_position: Vector3) -> void:
 	particles.emitting = true
 	get_tree().create_timer(1.2).timeout.connect(particles.queue_free)
 
-func _aimed_at_bag(max_distance: float = 3.8) -> Dictionary:
+
+func _aimed_at_bag(max_distance: float = 5.0) -> Dictionary:
 	if not is_instance_valid(cam):
 		return {}
-	var origin: Vector3 = cam.global_position
-	var direction: Vector3 = -cam.global_transform.basis.z.normalized()
-	var best: Dictionary = {}
-	var best_distance := max_distance + 0.001
+
+	var space_state := get_world_3d().direct_space_state
+	var ray_origin := cam.global_position
+	var ray_direction := -cam.global_transform.basis.z.normalized()
+	var ray_end := ray_origin + ray_direction * max_distance
+
+	var query := PhysicsRayQueryParameters3D.create(ray_origin, ray_end)
+	query.collide_with_areas = true
+	query.collide_with_bodies = true
+
+	var excluded: Array[RID] = []
+	if is_instance_valid(player):
+		excluded.append(player.get_rid())
+	query.exclude = excluded
+
+	var result := space_state.intersect_ray(query)
+
+	if result.is_empty():
+		return {}
+
+	var hit_object: Object = result.get("collider")
+
+	if not is_instance_valid(hit_object):
+		return {}
+
+	# Only accept a hit on a passenger's actual bag.
 	for person in people:
 		var person_node := person.get("node") as Node3D
-		if not is_instance_valid(person_node) or int(person.get("room", -999)) != room_index:
-			continue
-		var bag_name := str(person.get("bag", ""))
-		var bag_node := person_node.get_node_or_null(NodePath(bag_name)) as MeshInstance3D
-		if not is_instance_valid(bag_node):
-			bag_node = person_node.find_child(bag_name, true, false) as MeshInstance3D
-		if not is_instance_valid(bag_node) or not bag_node.is_visible_in_tree():
+
+		if not is_instance_valid(person_node):
 			continue
 
-		# Measure the closest point on the center-screen ray to the bag center.
-		# The tolerance matches the bag's real dimensions and is checked every
-		# frame, so the prompt does not expire after opening another bag.
-		var to_bag: Vector3 = bag_node.global_position - origin
-		var along_ray := to_bag.dot(direction)
-		if along_ray < 0.0 or along_ray > max_distance:
+		if int(person.get("room", -999)) != room_index:
 			continue
-		var closest_point := origin + direction * along_ray
-		var side_distance := closest_point.distance_to(bag_node.global_position)
-		if side_distance <= 0.34 and along_ray < best_distance:
-			best = person
-			best_distance = along_ray
-	return best
+
+		var bag_node := person_node.find_child(str(person.get("bag", "")), true, false)
+
+		if is_instance_valid(bag_node) and (hit_object == bag_node or bag_node.is_ancestor_of(hit_object)):
+			return person
+
+	return {}
+
+func _on_player_entered_room() -> void:
+	var attention_chance := 0.0
+
+	if rating >= 2.0 and rating < 3.0:
+		attention_chance = 0.15 + (rating - 2.0) * 0.30
+	elif rating >= 3.0 and rating < 4.0:
+		attention_chance = 0.45 + (rating - 3.0) * 0.40
+	elif rating >= 4.0:
+		attention_chance = 0.85 + (rating - 4.0) * 0.15
+
+	for person in people:
+		if not is_instance_valid(person.get("node")):
+			continue
+
+		if int(person.get("room", -999)) != room_index:
+			continue
+
+		person.looking = gun_out or shots_fired or rng.randf() < attention_chance
+		person.last_look = rng.randf_range(3.0, 5.0)
+
+		if person.looking and is_instance_valid(person.get("head")):
+			person.head.look_at(
+				player.global_position + Vector3(0.0, 0.7, 0.0),
+				Vector3.UP
+			)
+func _nearest_empty_seat(max_distance: float = 2.2) -> int:
+	var best_index := -1
+	var best_distance := max_distance
+	for i in range(seats.size()):
+		var seat: Dictionary = seats[i]
+		if int(seat.get("room",-999)) != room_index or bool(seat.get("occupied",false)):
+			continue
+		var seat_position: Vector3 = seat.position
+		var distance := player.global_position.distance_to(seat_position)
+		if distance < best_distance:
+			best_distance = distance
+			best_index = i
+	return best_index
+
+func _sit_down(seat_index: int) -> void:
+	if seat_index < 0 or seat_index >= seats.size():
+		return
+
+	if bool(seats[seat_index].get("occupied", false)):
+		return
+
+	var seat_position: Vector3 = seats[seat_index].position
+
+	is_sitting = true
+	sitting_seat_index = seat_index
+
+	seats[seat_index]["occupied"] = true
+
+	player.velocity = Vector3.ZERO
+
+	if is_instance_valid(player_collision):
+		player_collision.disabled = true
+
+	player.global_position = seat_position
+	player.global_position.y = 0.78
+
+	player.rotation.y = -PI * 0.5 if seat_position.x < 0.0 else PI * 0.5
+
+	cam.position.y = 0.47
+
+	gun_out = false
+
+	if is_instance_valid(gun_model):
+		gun_model.visible = false
+
+	_say("You sit down. Press E to stand up.")
+
+func _stand_up() -> void:
+	if not is_sitting:
+		return
+
+	var seat_position: Vector3 = player.global_position
+
+	if sitting_seat_index >= 0 and sitting_seat_index < seats.size():
+		seat_position = seats[sitting_seat_index].position
+		seats[sitting_seat_index]["occupied"] = false
+
+	# Move well into the aisle so the player capsule clears the table
+	# and seat collisions before collision is enabled again.
+	var aisle_direction := Vector3.ZERO
+
+	if seat_position.x < 0.0:
+		aisle_direction = Vector3(1.0, 0.0, 0.0)
+	else:
+		aisle_direction = Vector3(-1.0, 0.0, 0.0)
+
+	player.global_position = seat_position + aisle_direction * 2.15
+	player.global_position.y = 1.05
+
+	player.velocity = Vector3.ZERO
+
+	is_sitting = false
+	sitting_seat_index = -1
+
+	cam.position.y = 0.58
+
+	if is_instance_valid(player_collision):
+		player_collision.disabled = false
+
+	_say("You stand up.")
 
 func _update_interaction_prompt() -> void:
 	if menu_open or search_open or inventory_open or game_over:
 		interaction_label.visible = false
+		seat_interaction_label.visible = false
 		return
-	var aimed := _aimed_at_bag(3.8)
-	interaction_label.text = "[E] OPEN BAG"
-	interaction_label.visible = not aimed.is_empty()
 
+	if is_sitting:
+		interaction_label.visible = false
+		seat_interaction_label.text = "[E] STAND UP"
+		seat_interaction_label.visible = true
+		return
+
+	var aimed := _aimed_at_bag(5.0)
+	var empty_seat := _nearest_empty_seat(2.2)
+
+	# Bag prompt.
+	if not aimed.is_empty():
+		interaction_label.text = "[E] OPEN BAG"
+		interaction_label.visible = true
+	else:
+		interaction_label.visible = false
+
+	# Seat prompt underneath the bag prompt.
+	if empty_seat >= 0:
+		seat_interaction_label.text = "[E] SIT DOWN" if aimed.is_empty() else "[E] SIT DOWN (LOOK AWAY FROM BAG)"
+		seat_interaction_label.visible = true
+	else:
+		seat_interaction_label.visible = false
 func _interact() -> void:
+	if is_sitting:
+		_stand_up()
+		return
+
+	# Stop a nearby passenger report first.
 	for person in people:
-		if not is_instance_valid(person.get("node")) or int(person.get("room", -999)) != room_index:
+		if not is_instance_valid(person.get("node")):
 			continue
+
+		if int(person.get("room", -999)) != room_index:
+			continue
+
 		if float(person.get("report_timer", -1.0)) < 0.0:
 			continue
+
 		if person.node.global_position.distance_to(player.global_position) <= 2.2:
 			_cancel_person_report(person)
 			_say("You stopped %s from calling train staff!" % str(person.name))
 			return
-	var aimed := _aimed_at_bag(3.8)
+
+	# Looking directly at a passenger takes priority over sitting.
+	var aimed := _aimed_at_bag(5.0)
+
 	if not aimed.is_empty():
 		_open_search(aimed)
 		return
-	_say("Move within reach and aim the crosshair directly at a bag.")
 
+	var empty_seat := _nearest_empty_seat(2.2)
+
+	if empty_seat >= 0:
+		_sit_down(empty_seat)
+		return
+
+	_say("Move closer to an empty seat or aim at a passenger.")
 func _open_search(p: Dictionary, count_notice := true) -> void:
 	gun_out = false
 	if is_instance_valid(gun_model):
@@ -1269,6 +1624,7 @@ func _take_item(item: String) -> void:
 	if inventory.size()>=SLOT_COUNT:
 		_say("Inventory full. Open I to make room.")
 		return
+	_mark_suspicious_action(0.5)
 	inventory.append(item)
 	search_items.erase(item)
 	selected_person.contents.erase(item)
@@ -1276,6 +1632,8 @@ func _take_item(item: String) -> void:
 	_refresh_search()
 
 func _take_cash() -> void:
+	if search_cash > 0:
+		_mark_suspicious_action(0.5)
 	money += search_cash
 	selected_person.cash = 0
 	search_cash = 0
