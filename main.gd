@@ -673,16 +673,19 @@ func _notify_train_staff() -> void:
 func _dispatch_security() -> void:
 	rating = minf(5.0, rating + 0.5)
 	security_alert_count += 1
-	staff_dispatch_cooldown = 0.0
-	if not security_units.is_empty():
-		for unit in security_units:
-			unit.speed = 1.6 + float(security_alert_count) * 0.38
-		return
-	if shot_room < 0 or security_units.is_empty():
+
+	var new_speed := minf(
+		1.35 + float(security_alert_count - 1) * 0.08,
+		2.2
+	)
+
+	for unit in security_units:
+		unit.speed = new_speed
+
+	if security_units.is_empty():
 		shot_room = room_index
 		shot_position = player.global_position
 		get_tree().create_timer(2.5).timeout.connect(_spawn_security_guards)
-
 func _spawn_security_guards() -> void:
 	if game_over or not security_units.is_empty():
 		return
@@ -699,8 +702,24 @@ func _spawn_security_guards() -> void:
 		tag.billboard = BaseMaterial3D.BILLBOARD_ENABLED
 		tag.modulate = Color(1.0,0.82,0.32)
 		guard.add_child(tag)
-		security_units.append({"node":guard,"room":room_index,"speed":1.6 + float(security_alert_count) * 0.38})
+		guard_data["speed"] = minf(1.35 + float(security_alert_count - 1) * 0.08, 2.2)
 
+func _check_departing_passengers(room_id: int) -> void:
+	if not gun_out:
+		return
+
+	for p in people:
+		if int(p.room) != room_id:
+			continue
+		if not is_instance_valid(p.node):
+			continue
+		if not bool(p.looking):
+			continue
+
+		if rng.randf() < 0.08:
+			_notify_train_staff()
+			_say("Someone from the previous car reported you!")
+			return
 func _update_security(delta: float) -> void:
 	for unit in security_units:
 		var guard: Node3D = unit.node
@@ -757,7 +776,9 @@ func _physics_process(delta: float) -> void:
 	player.position.x = clampf(player.position.x,-3.45,3.45)
 	var calculated_room := maxi(0, int(floor((-player.position.z + ROOM_LENGTH * 0.5) / ROOM_LENGTH)))
 	if calculated_room != room_index:
-		_cancel_room_reports(room_index)
+		var previous_room := room_index
+		_check_departing_passengers(previous_room)
+		_cancel_room_reports(previous_room)
 		room_index = calculated_room
 		_ensure_rooms()
 
@@ -824,7 +845,49 @@ func _input(event: InputEvent) -> void:
 				_punch()
 			get_viewport().set_input_as_handled()
 
+func _make_passenger_fall(passenger: Dictionary) -> void:
+	if not is_instance_valid(passenger.node):
+		return
 
+	var old_node: Node3D = passenger.node
+
+	var fallen := RigidBody3D.new()
+	fallen.name = "FallenPassenger"
+	fallen.global_transform = old_node.global_transform
+	fallen.mass = 8.0
+	fallen.linear_damp = 1.4
+	fallen.angular_damp = 2.5
+	fallen.collision_layer = 1
+	fallen.collision_mask = 1
+
+	var collision := CollisionShape3D.new()
+	var capsule := CapsuleShape3D.new()
+	capsule.radius = 0.32
+	capsule.height = 1.0
+	collision.shape = capsule
+	collision.position.y = 0.5
+	fallen.add_child(collision)
+
+	add_child(fallen)
+
+	for child in old_node.get_children():
+		child.reparent(fallen, true)
+
+	old_node.queue_free()
+
+	fallen.apply_central_impulse(Vector3(
+		rng.randf_range(-0.8, 0.8),
+		1.2,
+		rng.randf_range(-0.8, 0.8)
+	))
+
+	fallen.apply_torque_impulse(Vector3(
+		rng.randf_range(-1.5, 1.5),
+		rng.randf_range(-1.5, 1.5),
+		rng.randf_range(-1.5, 1.5)
+	))
+
+	get_tree().create_timer(10.0).timeout.connect(fallen.queue_free)
 func _create_fist_model() -> void:
 	fist_model = Node3D.new()
 	fist_model.name = "PlayerFist"
@@ -892,7 +955,7 @@ func _punch() -> void:
 			var victim: Node3D = best.node
 			_cancel_person_report(best)
 			people.erase(best)
-			victim.queue_free()
+			_make_passenger_fall(best)
 
 func _fire_gun() -> void:
 	if not inventory.has("Pistol"):
