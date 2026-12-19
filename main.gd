@@ -699,7 +699,7 @@ func _create_person(parent: Node3D, pos: Vector3, typ: Dictionary, n: int, idx: 
 		person_root.add_child(foot)
 
 	var bag_name := "Backpack" if typ.value <= 3 else ("Suitcase" if typ.value >= 5 else "Duffle bag")
-	var bag_color := Color(0.12, 0.15, 0.18) if bag_name == "Backpack" else (Color(0.38, 0.27, 0.16) if bag_name == "Duffle bag" else Color(0.34, 0.36, 0.40))
+	var bag_color := Color(0.068, 0.177, 0.0, 1.0) if bag_name == "Backpack" else (Color(0.38, 0.27, 0.16) if bag_name == "Duffle bag" else Color(0.34, 0.36, 0.40))
 	box(person_root, Vector3(0.68, 0.25, 0.28), Vector3(0.42, 0.48, 0.28), bag_color, bag_name)
 
 	var cash_range: Array = typ.cash
@@ -907,6 +907,7 @@ func _animate_train(delta: float) -> void:
 
 
 
+
 func _update_people(delta: float) -> void:
 	for p in people:
 		var person_node := p.get("node") as Node3D
@@ -932,6 +933,25 @@ func _update_people(delta: float) -> void:
 			p["idle_look_y"] = 0.0
 		if not p.has("scared"):
 			p["scared"] = false
+
+		# Update passenger facial expressions.
+		var passenger_mouth := p.get("mouth") as MeshInstance3D
+
+		if is_instance_valid(passenger_mouth):
+			var mouth_mesh := passenger_mouth.mesh as BoxMesh
+
+			if is_instance_valid(mouth_mesh):
+				# Remember the original expression.
+				if not p.has("normal_mouth_size"):
+					p["normal_mouth_size"] = mouth_mesh.size
+
+				var normal_size: Vector3 = p["normal_mouth_size"]
+				var target_size := Vector3(0.075, 0.09, 0.035) if bool(p.get("scared", false)) else normal_size
+
+				mouth_mesh.size = mouth_mesh.size.lerp(
+					target_size,
+					minf(1.0, delta * 8.0)
+				)
 
 		# Reset casual glances when the player leaves the car.
 		if not same_room:
@@ -1008,74 +1028,6 @@ func _update_people(delta: float) -> void:
 		alert_label.text = "STAFF ALERT"
 		speaker_cooldown = 28.0
 
-func _start_person_report(p: Dictionary, remote_call := false) -> void:
-	if (gun_out and not remote_call) or not is_instance_valid(p.get("node")):
-		return
-	if float(p.get("report_timer", -1.0)) >= 0.0:
-		return
-
-	p.report_timer = rng.randf_range(2.5, 4.0)
-
-	var phone := Node3D.new()
-	phone.name = "ReportingPhone"
-	phone.position = Vector3(0.34, 1.13, -0.38)
-	p.node.add_child(phone)
-
-	var phone_body := MeshInstance3D.new()
-	var phone_mesh := BoxMesh.new()
-	phone_mesh.size = Vector3(0.19, 0.31, 0.055)
-	phone_body.mesh = phone_mesh
-	phone_body.material_override = mat(Color(0.015, 0.018, 0.025), 0.28)
-	phone.add_child(phone_body)
-
-	var screen := MeshInstance3D.new()
-	var screen_mesh := BoxMesh.new()
-	screen_mesh.size = Vector3(0.145, 0.235, 0.012)
-	screen.mesh = screen_mesh
-	screen.position.z = -0.035
-	screen.material_override = mat(Color(0.12, 0.72, 0.95), 0.2)
-	phone.add_child(screen)
-
-	var call_dot := MeshInstance3D.new()
-	var dot_mesh := SphereMesh.new()
-	dot_mesh.radius = 0.035
-	dot_mesh.height = 0.07
-	call_dot.mesh = dot_mesh
-	call_dot.position = Vector3(0.0, 0.0, -0.045)
-	call_dot.material_override = mat(Color(1.0, 0.08, 0.06), 0.2)
-	phone.add_child(call_dot)
-
-	var phone_arm := p.node.get_node_or_null("RightArm") as Node3D
-	if is_instance_valid(phone_arm):
-		p.phone_arm = phone_arm
-		p.phone_arm_original_position = phone_arm.position
-		p.phone_arm_original_rotation = phone_arm.rotation
-
-		var arm_tween := create_tween()
-		arm_tween.set_parallel(true)
-		arm_tween.tween_property(phone_arm, "position", Vector3(0.30, 0.78, -0.28), 0.28)
-		arm_tween.tween_property(phone_arm, "rotation:z", 0.12, 0.28)
-
-	# Separate floating label so the phone cannot hide it.
-	var label := Label3D.new()
-	label.name = "CallLabel"
-	label.text = "CALLING STAFF"
-	label.position = Vector3(0.0, 2.05, 0.0)
-	label.font_size = 34
-	label.billboard = BaseMaterial3D.BILLBOARD_ENABLED
-	label.modulate = Color(1.0, 0.12, 0.10)
-	label.outline_size = 12
-	label.pixel_size = 0.006
-	label.no_depth_test = true
-	p.node.add_child(label)
-
-	p.phone_node = phone
-	p.call_label = label
-	p.phone_bob_time = 0.0
-
-	alert_label.text = "%s IS CALLING STAFF — RETURN TO CAR %d" % [str(p.name).to_upper(), int(p.room) + 1]
-	alert_time = 6.0
-	_say("%s is calling train staff. Go back and interrupt the call!" % str(p.name))
 func _update_report_phone(p: Dictionary) -> void:
 	if is_instance_valid(p.get("phone_node")):
 		p.phone_bob_time = float(p.get("phone_bob_time", 0.0)) + get_process_delta_time()
@@ -1124,7 +1076,36 @@ func _notify_train_staff() -> void:
 	alert_label.text = "STAFF ALERT"
 	alert_time = 5.0
 	_say("A passenger has reported you. Train security is on the way!")
+func _start_person_report(p: Dictionary, urgent: bool = false) -> void:
+	if not is_instance_valid(p.get("node")):
+		return
 
+	if float(p.get("report_timer", -1.0)) >= 0.0:
+		return
+
+	p["report_timer"] = 2.0 if urgent else 3.0
+	p["phone_bob_time"] = 0.0
+
+	if is_instance_valid(p.get("phone_node")):
+		p.phone_node.queue_free()
+
+	var phone := MeshInstance3D.new()
+	phone.name = "ReportingPhone"
+
+	var phone_mesh := BoxMesh.new()
+	phone_mesh.size = Vector3(0.07, 0.13, 0.025)
+	phone.mesh = phone_mesh
+
+	var phone_material := StandardMaterial3D.new()
+	phone_material.albedo_color = Color(0.035, 0.04, 0.05)
+	phone_material.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	phone.material_override = phone_material
+
+	p.node.add_child(phone)
+	phone.position = Vector3(0.0, 1.13, -0.25)
+	p["phone_node"] = phone
+
+	_say("A passenger is reporting you!")
 func _dispatch_security() -> void:
 	security_alert_count += 1
 
