@@ -1,0 +1,1187 @@
+extends Node3D
+
+const ROOM_LENGTH := 14.0
+const ROOM_WIDTH := 8.0
+const ROOM_HEIGHT := 4.0
+const ROOM_TYPES := [
+	{"name":"Budget", "weight":18, "value":1, "cash":[3,18], "loot":["Old ticket","Toothbrush","Loose change","Snack wrapper"]},
+	{"name":"Standard", "weight":30, "value":2, "cash":[8,45], "loot":["Phone charger","Snack","Small keepsake","Coin purse"]},
+	{"name":"Comfort", "weight":27, "value":3, "cash":[20,85], "loot":["Power bank","Watch","First-aid pouch","Quality headphones"]},
+	{"name":"Premium", "weight":15, "value":4, "cash":[50,160], "loot":["Camera","Silver ring","Gift card","Compact toolkit"]},
+	{"name":"First Class", "weight":8, "value":5, "cash":[100,300], "loot":["Tablet","Gold-plated pen","Rare collectible","Designer wallet"]},
+	{"name":"Royal Suite", "weight":2, "value":6, "cash":[250,650], "loot":["Antique watch","Rare jewel","Luxury timepiece","Collector coin"]}
+]
+const SLOT_COUNT := 10
+var player: CharacterBody3D
+var cam: Camera3D
+var gun_model: Node3D
+var gun_out := false
+var world_env: WorldEnvironment
+var hud: CanvasLayer
+var menu_panel: Panel
+var inventory_panel: Panel
+var search_panel: Panel
+var popup_label: Label
+var status_label: Label
+var room_label: Label
+var alert_label: Label
+var interaction_label: Label
+var room_index := 0
+var current_room_type: Dictionary
+var room_nodes: Dictionary = {}
+var people: Array[Dictionary] = []
+var inventory: Array[String] = ["Pocket viewer", "Pistol"]
+var money := 0
+var rating := 0.0
+var security_alert_count := 0
+var game_over := false
+var energy := 100.0
+var selected_person: Dictionary = {}
+var search_items: Array[String] = []
+var search_cash := 0
+var search_open := false
+var inventory_open := false
+var menu_open := true
+var time_passed := 0.0
+var look_sens := 0.0022
+var bob_time := 0.0
+var message_time := 0.0
+var alert_time := 0.0
+var camera_gadget_count := 0
+var noise_pucks := 0
+var speaker_cooldown := 0.0
+var rng := RandomNumberGenerator.new()
+var exterior: Array[Node3D] = []
+var security_units: Array[Dictionary] = []
+var security_dispatched := false
+var staff_dispatch_cooldown := 0.0
+var fist_model: Node3D
+var shots_fired := false
+var shot_room := -1
+var shot_position := Vector3.ZERO
+
+func _ready() -> void:
+	rng.randomize()
+	_setup_input_actions()
+	_setup_environment()
+	_build_train_shell()
+	_create_player()
+	_build_hud()
+	_ensure_rooms()
+	_show_menu()
+	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+
+func _setup_environment() -> void:
+	var env := Environment.new()
+	env.background_mode = Environment.BG_SKY
+	env.sky = Sky.new()
+	env.sky.sky_material = ProceduralSkyMaterial.new()
+	env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
+	env.ambient_light_color = Color(0.55,0.62,0.72)
+	env.ambient_light_energy = 0.65
+	env.tonemap_mode = Environment.TONE_MAPPER_FILMIC
+	world_env = WorldEnvironment.new()
+	world_env.environment = env
+	add_child(world_env)
+	var sun := DirectionalLight3D.new()
+	sun.rotation_degrees = Vector3(-35,-25,0)
+	sun.light_energy = 0.8
+	add_child(sun)
+
+func mat(color: Color, rough := 0.85, metallic := 0.0) -> StandardMaterial3D:
+	var m := StandardMaterial3D.new()
+	m.albedo_color = color
+	m.roughness = rough
+	m.metallic = metallic
+	return m
+
+func box(parent: Node3D, pos: Vector3, size: Vector3, color: Color, name := "Block") -> MeshInstance3D:
+	var mi := MeshInstance3D.new()
+	mi.name = name
+	var mesh := BoxMesh.new()
+	mesh.size = size
+	mi.mesh = mesh
+	mi.position = pos
+	mi.material_override = mat(color)
+	parent.add_child(mi)
+	return mi
+
+func solid_box(parent: Node3D, pos: Vector3, size: Vector3, color: Color, node_name := "SolidFurniture") -> MeshInstance3D:
+	var visual := box(parent, pos, size, color, node_name)
+	var body := StaticBody3D.new()
+	body.name = node_name + "Collision"
+	body.position = pos
+	var shape_node := CollisionShape3D.new()
+	var shape := BoxShape3D.new()
+	shape.size = size
+	shape_node.shape = shape
+	body.add_child(shape_node)
+	parent.add_child(body)
+	return visual
+
+func _build_train_shell() -> void:
+	# Repeating interior shell is generated with the passenger rooms.
+	pass
+
+func _create_player() -> void:
+	player = CharacterBody3D.new()
+	player.name = "Player"
+	player.position = Vector3(0,1.05,2.5)
+	add_child(player)
+	var col := CollisionShape3D.new()
+	var capsule := CapsuleShape3D.new()
+	capsule.radius = 0.34
+	capsule.height = 1.8
+	col.shape = capsule
+	player.add_child(col)
+	cam = Camera3D.new()
+	cam.position = Vector3(0,0.58,0)
+	cam.current = true
+	player.add_child(cam)
+
+	# Simple first-person pistol prop, hidden until right mouse is held.
+	gun_model = Node3D.new()
+	gun_model.name = "PistolView"
+	cam.add_child(gun_model)
+	_create_fist_model()
+	var grip := MeshInstance3D.new()
+	var grip_mesh := BoxMesh.new()
+	grip_mesh.size = Vector3(0.12, 0.22, 0.16)
+	grip.mesh = grip_mesh
+	grip.position = Vector3(0.24, -0.25, -0.48)
+	grip.material_override = mat(Color(0.12, 0.13, 0.15))
+	gun_model.add_child(grip)
+	var barrel := MeshInstance3D.new()
+	var barrel_mesh := BoxMesh.new()
+	barrel_mesh.size = Vector3(0.11, 0.10, 0.34)
+	barrel.mesh = barrel_mesh
+	barrel.position = Vector3(0.24, -0.17, -0.68)
+	barrel.material_override = mat(Color(0.22, 0.23, 0.25), 0.45, 0.5)
+	gun_model.add_child(barrel)
+	gun_model.visible = false
+
+func _build_hud() -> void:
+	hud = CanvasLayer.new()
+	add_child(hud)
+	var root := Control.new()
+	root.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	hud.add_child(root)
+	room_label = Label.new()
+	room_label.position = Vector2(18,14)
+	room_label.add_theme_font_size_override("font_size",22)
+	root.add_child(room_label)
+	status_label = Label.new()
+	status_label.position = Vector2(18,48)
+	status_label.add_theme_font_size_override("font_size",17)
+	root.add_child(status_label)
+	alert_label = Label.new()
+	alert_label.set_anchors_and_offsets_preset(Control.PRESET_CENTER_TOP)
+	alert_label.position = Vector2(-230,70)
+	alert_label.size = Vector2(460,42)
+	alert_label.clip_text = true
+	alert_label.autowrap_mode = TextServer.AUTOWRAP_OFF
+	alert_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	alert_label.add_theme_font_size_override("font_size",25)
+	alert_label.add_theme_color_override("font_color",Color(1.0,0.82,0.35))
+	root.add_child(alert_label)
+	popup_label = Label.new()
+	popup_label.set_anchors_and_offsets_preset(Control.PRESET_CENTER_BOTTOM)
+	popup_label.position = Vector2(-330,-100)
+	popup_label.size = Vector2(660,38)
+	popup_label.clip_text = true
+	popup_label.autowrap_mode = TextServer.AUTOWRAP_OFF
+	popup_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	popup_label.add_theme_font_size_override("font_size",20)
+	root.add_child(popup_label)
+	interaction_label = Label.new()
+	interaction_label.set_anchors_and_offsets_preset(Control.PRESET_CENTER_BOTTOM)
+	interaction_label.position = Vector2(-260, -155)
+	interaction_label.size = Vector2(520, 42)
+	interaction_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	interaction_label.add_theme_font_size_override("font_size", 22)
+	interaction_label.add_theme_color_override("font_color", Color(1.0, 0.91, 0.62))
+	interaction_label.visible = false
+	root.add_child(interaction_label)
+	_update_hud()
+
+func _make_panel(title_text: String, size: Vector2) -> Panel:
+	var p := Panel.new()
+	p.size = size
+	p.position = (Vector2(1280,720)-size)/2
+	var style := StyleBoxFlat.new()
+	style.bg_color = Color(0.035,0.055,0.08,0.97)
+	style.border_color = Color(0.38,0.55,0.68)
+	style.set_border_width_all(2)
+	style.set_corner_radius_all(12)
+	p.add_theme_stylebox_override("panel",style)
+	hud.add_child(p)
+	var title := Label.new()
+	title.text = title_text
+	title.position = Vector2(22,14)
+	title.add_theme_font_size_override("font_size",27)
+	p.add_child(title)
+	return p
+
+func _show_menu() -> void:
+	menu_open = true
+	menu_panel = _make_panel("LAST STOP",Vector2(560,450))
+	var intro := Label.new()
+	intro.text = "Explore the cars. Search bags. Avoid attention."
+	intro.position = Vector2(25,68)
+	intro.size = Vector2(510,65)
+	intro.add_theme_font_size_override("font_size",17)
+	menu_panel.add_child(intro)
+	var controls := Label.new()
+	controls.text = "CONTROLS\nWASD  Move   •   Mouse  Look\nE  Search   •   I  Inventory\nRight Mouse  Draw   •   Left Mouse  Fire\nShift  Sprint   •   Esc  Menu"
+	controls.position = Vector2(25,145)
+	controls.size = Vector2(510,170)
+	controls.add_theme_font_size_override("font_size",18)
+	menu_panel.add_child(controls)
+	var start := Button.new()
+	start.text = "BOARD THE TRAIN"
+	start.position = Vector2(25,350)
+	start.size = Vector2(510,55)
+	start.pressed.connect(_close_menu)
+	menu_panel.add_child(start)
+
+func _close_menu() -> void:
+	if is_instance_valid(menu_panel):
+		menu_panel.queue_free()
+	menu_open = false
+	Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
+
+func _choose_room_type() -> Dictionary:
+	var total := 0
+	for t in ROOM_TYPES: total += int(t.weight)
+	var pick := rng.randi_range(1,total)
+	for t in ROOM_TYPES:
+		pick -= int(t.weight)
+		if pick <= 0: return t
+	return ROOM_TYPES[1]
+
+func _ensure_rooms() -> void:
+	for idx in range(room_index-1,room_index+3):
+		if not room_nodes.has(idx):
+			var typ: Dictionary = ROOM_TYPES[1] if idx == 0 else _choose_room_type()
+			_generate_room(idx,typ)
+	_update_hud()
+
+func _generate_room(idx: int, typ: Dictionary) -> void:
+	var root := Node3D.new()
+	root.name = "Room_%d_%s" % [idx,typ.name.replace(" ","")]
+	root.position.z = -float(idx)*ROOM_LENGTH
+	add_child(root)
+	room_nodes[idx] = root
+	var floor_col := Color(0.22,0.24,0.27)
+	box(root,Vector3(0,-0.12,0),Vector3(ROOM_WIDTH,0.24,ROOM_LENGTH),floor_col,"Floor")
+	box(root,Vector3(0,ROOM_HEIGHT,0),Vector3(ROOM_WIDTH,0.22,ROOM_LENGTH),Color(0.83,0.82,0.76),"Ceiling")
+	box(root,Vector3(-ROOM_WIDTH/2,ROOM_HEIGHT/2,0),Vector3(0.22,ROOM_HEIGHT,ROOM_LENGTH),Color(0.57,0.60,0.63),"LeftWall")
+	box(root,Vector3(ROOM_WIDTH/2,ROOM_HEIGHT/2,0),Vector3(0.22,ROOM_HEIGHT,ROOM_LENGTH),Color(0.57,0.60,0.63),"RightWall")
+	# Window openings are represented by dark frames and bright outdoor panels.
+	for side in [-1,1]:
+		for wz in [-4.5,0,4.5]:
+			box(root,Vector3(side*3.88,2.35,wz),Vector3(0.08,1.45,3.35),Color(0.08,0.12,0.16),"WindowFrame")
+			var window_view := box(root,Vector3(side*3.82,2.35,wz),Vector3(0.04,1.27,3.15),Color(0.26,0.48,0.61),"WindowView")
+			var glass := mat(Color(0.26,0.48,0.61,0.10),0.25,0.15)
+			glass.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+			glass.depth_draw_mode = BaseMaterial3D.DEPTH_DRAW_DISABLED
+			window_view.material_override = glass
+			box(root,Vector3(side*3.78,1.56,wz),Vector3(0.22,0.08,3.35),Color(0.35,0.25,0.18),"WindowSill")
+	# End partitions and doorway.
+	for endz in [-6.85,6.85]:
+		box(root,Vector3(0,2,endz),Vector3(ROOM_WIDTH,4,0.18),Color(0.48,0.50,0.53),"EndWall")
+		box(root,Vector3(0,1.35,endz),Vector3(1.8,2.7,0.25),Color(0.12,0.17,0.21),"ConnectingDoor")
+	# seats and tables
+	var seat_colors: Array[Color] = [
+	Color(0.28, 0.19, 0.16),
+	Color(0.22, 0.30, 0.36),
+	Color(0.25, 0.33, 0.29),
+	Color(0.36, 0.27, 0.19),
+	Color(0.34, 0.28, 0.39),
+	Color(0.55, 0.42, 0.18)
+]
+
+	var seat_color: Color = seat_colors[
+		clampi(int(typ.value) - 1, 0, seat_colors.size() - 1)
+	]
+	for side in [-1,1]:
+		for z in [-4.3,-1.3,1.7,4.7]:
+			var x: float = float(side) * 2.65
+			solid_box(root,Vector3(x,0.65,z),Vector3(1.45,0.22,1.35),seat_color,"Seat")
+			for leg_x in [-0.58, 0.58]:
+				for leg_z in [-0.52, 0.52]:
+					solid_box(root, Vector3(x + leg_x, 0.27, z + leg_z), Vector3(0.09, 0.54, 0.09), Color(0.16, 0.17, 0.19), "SeatLeg")
+			box(root,Vector3(x,1.25,z-0.48),Vector3(1.45,1.05,0.22),seat_color,"SeatBack")
+			var table_x := float(side) * 1.35
+			solid_box(root,Vector3(table_x,0.9,z),Vector3(0.8,0.08,0.8),Color(0.36,0.27,0.19),"Table")
+			for leg_x in [-0.32,0.32]:
+				for leg_z in [-0.32,0.32]:
+					solid_box(root,Vector3(table_x+leg_x,0.45,z+leg_z),Vector3(0.07,0.9,0.07),Color(0.19,0.17,0.15),"TableLeg")
+	# Label above the forward door.
+	var sign := Label3D.new()
+	sign.text = "CAR %d  •  %s" % [idx+1,typ.name.to_upper()]
+	sign.position = Vector3(0,3.05,-6.55)
+	sign.font_size = 48
+	sign.modulate = Color(1.0,0.88,0.55)
+	root.add_child(sign)
+	var count := 0 if (idx > 0 and rng.randf() < 0.22) else rng.randi_range(3,7)
+	var local_people: Array[Dictionary] = []
+	var seat_positions: Array[Vector2] = []
+	for seat_z in [-4.3, -1.3, 1.7, 4.7]:
+		seat_positions.append(Vector2(-2.65, seat_z))
+		seat_positions.append(Vector2(2.65, seat_z))
+	seat_positions.shuffle()
+	for n in range(count):
+		var seat_pos: Vector2 = seat_positions[n]
+		var person := _create_person(root,Vector3(seat_pos.x,0.76,seat_pos.y),typ,n,idx)
+		local_people.append(person)
+	people.append_array(local_people)
+	_build_outside(root,idx)
+
+func _create_person(parent: Node3D, pos: Vector3, typ: Dictionary, n: int, idx: int) -> Dictionary:
+	var person_root := Node3D.new()
+	person_root.position = pos
+	person_root.rotation.y = PI * 0.5 if pos.x < 0.0 else -PI * 0.5
+	parent.add_child(person_root)
+
+	var colors: Array[Color] = [
+		Color(0.30, 0.68, 0.88), Color(0.96, 0.70, 0.27),
+		Color(0.55, 0.78, 0.48), Color(0.83, 0.53, 0.73),
+		Color(0.91, 0.88, 0.75), Color(0.52, 0.56, 0.86)
+	]
+	var bean_color: Color = colors[rng.randi_range(0, colors.size() - 1)]
+
+	# Stationary lower body. The head is a separate pivot so the feet never rotate.
+	var body := MeshInstance3D.new()
+	var body_mesh := SphereMesh.new()
+	body_mesh.radius = 0.39
+	body_mesh.height = 0.88
+	body.mesh = body_mesh
+	body.position = Vector3(0,0.40,0.02)
+	body.scale = Vector3(0.92,0.88,0.82)
+	body.material_override = mat(bean_color,0.55)
+	person_root.add_child(body)
+
+	var head_pivot := Node3D.new()
+	head_pivot.name = "HeadPivot"
+	head_pivot.position = Vector3(0,0.73,0.0)
+	person_root.add_child(head_pivot)
+	var head := MeshInstance3D.new()
+	var head_mesh := SphereMesh.new()
+	head_mesh.radius = 0.30
+	head_mesh.height = 0.66
+	head.mesh = head_mesh
+	head.scale = Vector3(0.98,1.0,0.88)
+	head.material_override = mat(bean_color,0.55)
+	head_pivot.add_child(head)
+
+	var face_material := mat(Color(0.035,0.035,0.045),0.35)
+	for eye_x in [-0.105,0.105]:
+		var eye := MeshInstance3D.new()
+		var eye_mesh := SphereMesh.new()
+		eye_mesh.radius = 0.045
+		eye_mesh.height = 0.09
+		eye.mesh = eye_mesh
+		eye.position = Vector3(eye_x,0.045,-0.255)
+		eye.material_override = face_material
+		head_pivot.add_child(eye)
+
+	var expression := rng.randi_range(0,3)
+	var mouth := MeshInstance3D.new()
+	var mouth_mesh := BoxMesh.new()
+	mouth_mesh.size = Vector3(0.075,0.09,0.035) if expression == 3 else Vector3(0.16,0.028,0.03)
+	mouth.mesh = mouth_mesh
+	mouth.position = Vector3(0,-0.075,-0.27)
+	mouth.material_override = face_material
+	if expression == 2:
+		mouth.rotation.z = PI
+	head_pivot.add_child(mouth)
+
+	for arm_x in [-0.39,0.39]:
+		var arm := MeshInstance3D.new()
+		var arm_mesh := CapsuleMesh.new()
+		arm_mesh.radius = 0.075
+		arm_mesh.height = 0.42
+		arm.mesh = arm_mesh
+		arm.position = Vector3(arm_x,0.32,-0.02)
+		arm.rotation.z = -0.55 if arm_x < 0.0 else 0.55
+		arm.material_override = mat(bean_color.darkened(0.12))
+		person_root.add_child(arm)
+
+	for foot_x in [-0.19,0.19]:
+		var foot := MeshInstance3D.new()
+		var foot_mesh := SphereMesh.new()
+		foot_mesh.radius = 0.14
+		foot_mesh.height = 0.20
+		foot.mesh = foot_mesh
+		foot.position = Vector3(foot_x,0.07,-0.42)
+		foot.scale = Vector3(1.0,0.65,1.3)
+		foot.material_override = mat(Color(0.12,0.13,0.16))
+		person_root.add_child(foot)
+
+	var bag_name := "Backpack" if typ.value <= 3 else ("Suitcase" if typ.value >= 5 else "Duffle bag")
+	var bag_color := Color(0.12,0.15,0.18) if bag_name == "Backpack" else (Color(0.38,0.27,0.16) if bag_name == "Duffle bag" else Color(0.34,0.36,0.40))
+	box(person_root,Vector3(0.68,0.25,0.28),Vector3(0.42,0.48,0.28),bag_color,bag_name)
+
+	var cash_range: Array = typ.cash
+	var cash := rng.randi_range(int(cash_range[0]),int(cash_range[1]))
+	var loot: Array = typ.loot.duplicate()
+	loot.shuffle()
+	var contents: Array[String] = []
+	for i in range(rng.randi_range(1,3)):
+		contents.append(str(loot[i]))
+	if typ.value >= 3 and rng.randf() < 0.35:
+		contents.append("Pocket camera")
+	if typ.value >= 4 and rng.randf() < 0.3:
+		contents.append("Noise puck")
+
+	return {
+		"node":person_root,
+		"head":head_pivot,
+		"mouth":mouth,
+		"health":100,
+		"name":_random_name(),
+		"cash":cash,
+		"contents":contents,
+		"tier":int(typ.value),
+		"alert":false,
+		"looking":false,
+		"sleepy":false,
+		"bag":bag_name,
+		"room":idx,
+		"last_look":rng.randf_range(3.0,7.0),
+		"report_timer":-1.0,
+		"phone_node":null,
+		"armed_timer":-1.0,
+		"armed_fired":false,
+		"weapon_node":null,
+		"hostile_triggered":false
+	}
+
+func _random_name() -> String:
+	var names := ["Alex","Jordan","Morgan","Casey","Riley","Taylor","Jamie","Sam","Avery","Cameron","Drew","Quinn","Robin","Sky"]
+	return names[rng.randi_range(0,names.size()-1)]
+
+func _build_outside(parent: Node3D, idx: int) -> void:
+	# Trees are world-space objects beyond the carriage walls, visible through the glass.
+	for i in range(18):
+		var tree := Node3D.new()
+		var side := -1.0 if i % 2 == 0 else 1.0
+		tree.position = Vector3(
+			side * rng.randf_range(5.4,8.0),
+			rng.randf_range(-0.1,0.25),
+			rng.randf_range(-6.4,6.4)
+		)
+		parent.add_child(tree)
+		var trunk := MeshInstance3D.new()
+		var cylinder := CylinderMesh.new()
+		cylinder.top_radius = 0.15
+		cylinder.bottom_radius = 0.24
+		cylinder.height = rng.randf_range(3.0,6.0)
+		trunk.mesh = cylinder
+		trunk.position.y = cylinder.height * 0.5
+		trunk.material_override = mat(Color(0.25,0.16,0.10))
+		tree.add_child(trunk)
+		var crown := MeshInstance3D.new()
+		var sphere := SphereMesh.new()
+		sphere.radius = rng.randf_range(1.0,1.8)
+		sphere.height = sphere.radius * 2.0
+		crown.mesh = sphere
+		crown.position.y = cylinder.height
+		crown.material_override = mat(Color(0.09,0.34,0.13))
+		tree.add_child(crown)
+		exterior.append(tree)
+
+func _process(delta: float) -> void:
+	staff_dispatch_cooldown = maxf(0.0, staff_dispatch_cooldown - delta)
+	time_passed += delta
+	message_time = maxf(0,message_time-delta)
+	alert_time = maxf(0,alert_time-delta)
+	speaker_cooldown = maxf(0,speaker_cooldown-delta)
+	if message_time <= 0: popup_label.text = ""
+	if alert_time <= 0: alert_label.text = ""
+	if menu_open or search_open or inventory_open or game_over:
+		interaction_label.visible = false
+		return
+	_update_interaction_prompt()
+	_animate_train(delta)
+	_update_people(delta)
+	_update_security(delta)
+	_update_hud()
+	if rating >= 4 and speaker_cooldown <= 0:
+		alert_label.text = "STAFF ANNOUNCEMENT"
+		speaker_cooldown = 28.0
+		_say("Everyone looks over.")
+
+func _animate_train(delta: float) -> void:
+	bob_time += delta
+	player.position.y = 1.05 + sin(time_passed*8.0)*0.035 + sin(time_passed*13.0)*0.012
+	cam.rotation.z = sin(time_passed*3.2)*0.008
+	cam.rotation.x += sin(time_passed*7.0)*0.00035
+	# exterior slides backward past the windows
+	for item in exterior:
+		item.position.z += delta*5.5
+		if item.position.z > player.position.z+15:
+			item.position.z -= 95.0
+
+func _update_people(delta: float) -> void:
+	for p in people:
+		if not is_instance_valid(p.node):
+			continue
+		var head: Node3D = p.head
+		var same_room := int(p.room) == room_index
+		var distance: float = p.node.global_position.distance_to(player.global_position)
+
+		var mouth_mesh: BoxMesh = null
+		if is_instance_valid(p.get("mouth")):
+			mouth_mesh = p["mouth"].mesh as BoxMesh
+		if mouth_mesh != null:
+			mouth_mesh.size = Vector3(0.075,0.09,0.035) if gun_out else Vector3(0.16,0.028,0.03)
+		if gun_out and is_instance_valid(head):
+			head.look_at(player.global_position + Vector3(0.0,0.7,0.0),Vector3.UP)
+			p.looking = true
+		if rating >= 4.0 and same_room and distance < 8.0 and not bool(p.hostile_triggered):
+			p.hostile_triggered = true
+			_notify_train_staff()
+			energy = maxf(0.0, energy - 8.0)
+			_say("A passenger has spotted you and alerted staff!")
+		if energy <= 0.0:
+			_show_game_over("You were overwhelmed by the passengers.")
+			return
+
+		if shots_fired:
+			p.looking = true
+			if is_instance_valid(head):
+				var target := player.global_position + Vector3(0.0,0.7,0.0)
+				head.look_at(target,Vector3.UP)
+		else:
+			p.last_look = float(p.last_look) - delta
+			if p.last_look <= 0.0:
+				p.last_look = rng.randf_range(3.0,7.0)
+				p.looking = rng.randf() < 0.45
+			if is_instance_valid(head):
+				if p.looking and distance < 12.0:
+					head.look_at(player.global_position + Vector3(0.0,0.7,0.0),Vector3.UP)
+				else:
+					head.rotation.y = lerp_angle(head.rotation.y,0.0,delta*1.8)
+
+		if not same_room:
+			_cancel_person_report(p)
+			if float(p.armed_timer) >= 0.0:
+				p.armed_timer = -1.0
+			if is_instance_valid(p.weapon_node):
+				p.weapon_node.queue_free()
+			p.weapon_node = null
+			continue
+
+		if shots_fired and int(p.tier) >= 5 and not bool(p.armed_fired) and float(p.armed_timer) < 0.0:
+			p.armed_timer = rng.randf_range(4.5,5.8)
+			var blaster := MeshInstance3D.new()
+			blaster.name = "PassengerBlaster"
+			var blaster_mesh := BoxMesh.new()
+			blaster_mesh.size = Vector3(0.10,0.09,0.28)
+			blaster.mesh = blaster_mesh
+			blaster.position = Vector3(0.42,0.42,-0.34)
+			blaster.material_override = mat(Color(0.12,0.13,0.15),0.4,0.25)
+			p.node.add_child(blaster)
+			p.weapon_node = blaster
+		if float(p.armed_timer) >= 0.0 and not bool(p.armed_fired):
+			p.armed_timer = maxf(0.0,float(p.armed_timer)-delta)
+			if p.armed_timer <= 0.0:
+				p.armed_fired = true
+				energy = maxf(0.0,energy-12.0)
+				_say("Passenger fires back!")
+
+		if gun_out:
+			_cancel_person_report(p)
+		elif float(p.report_timer) >= 0.0:
+			if distance > 5.5:
+				_cancel_person_report(p)
+			else:
+				p.report_timer = maxf(0.0,float(p.report_timer)-delta)
+				_update_report_phone(p)
+				if float(p.report_timer) <= 0.0:
+					_complete_person_report(p)
+	if rating >= 4 and speaker_cooldown <= 0.0:
+		alert_label.text = "STAFF ALERT"
+		speaker_cooldown = 28.0
+
+func _start_person_report(p: Dictionary) -> void:
+	if gun_out or int(p.room) != room_index or not is_instance_valid(p.node):
+		return
+	if float(p.report_timer) >= 0.0:
+		return
+	p.report_timer = rng.randf_range(5.0, 10.0)
+	var phone := Node3D.new()
+	phone.name = "ReportingPhone"
+	phone.position = Vector3(0.0, 1.65, 0.0)
+	p.node.add_child(phone)
+	var phone_body := MeshInstance3D.new()
+	var phone_mesh := BoxMesh.new()
+	phone_mesh.size = Vector3(0.20, 0.30, 0.08)
+	phone_body.mesh = phone_mesh
+	phone_body.material_override = mat(Color(0.82, 0.025, 0.035), 0.4)
+	phone.add_child(phone_body)
+	var screen := MeshInstance3D.new()
+	var screen_mesh := BoxMesh.new()
+	screen_mesh.size = Vector3(0.13, 0.17, 0.018)
+	screen.mesh = screen_mesh
+	screen.position.z = -0.05
+	screen.material_override = mat(Color(1.0, 0.84, 0.72), 0.35)
+	phone.add_child(screen)
+	var label := Label3D.new()
+	label.name = "CallLabel"
+	label.text = "CALLING"
+	label.position = Vector3(0.0, 0.30, 0.0)
+	label.font_size = 22
+	label.billboard = BaseMaterial3D.BILLBOARD_ENABLED
+	label.modulate = Color(1.0, 0.22, 0.22)
+	phone.add_child(label)
+	p.phone_node = phone
+	_say("%s is trying to call train staff! Interrupt them!" % str(p.name))
+
+func _update_report_phone(p: Dictionary) -> void:
+	if not is_instance_valid(p.phone_node):
+		return
+	var label := p.phone_node.get_node_or_null("CallLabel") as Label3D
+	if is_instance_valid(label):
+		label.text = "CALLING %d" % ceili(float(p.report_timer))
+
+func _cancel_person_report(p: Dictionary) -> void:
+	p.report_timer = -1.0
+	if is_instance_valid(p.phone_node):
+		p.phone_node.queue_free()
+	p.phone_node = null
+
+func _cancel_room_reports(room_id: int) -> void:
+	for p in people:
+		if int(p.room) == room_id:
+			_cancel_person_report(p)
+
+func _complete_person_report(p: Dictionary) -> void:
+	_cancel_person_report(p)
+	if gun_out or int(p.room) != room_index:
+		return
+	_notify_train_staff()
+
+func _notify_train_staff() -> void:
+	_dispatch_security()
+	alert_label.text = "STAFF ALERT"
+	alert_time = 5.0
+	_say("A passenger has reported you. Train security is on the way!")
+
+func _dispatch_security() -> void:
+	rating = minf(5.0, rating + 0.5)
+	security_alert_count += 1
+	staff_dispatch_cooldown = 0.0
+	if not security_units.is_empty():
+		for unit in security_units:
+			unit.speed = 1.6 + float(security_alert_count) * 0.38
+		return
+	if shot_room < 0 or security_units.is_empty():
+		shot_room = room_index
+		shot_position = player.global_position
+		get_tree().create_timer(2.5).timeout.connect(_spawn_security_guards)
+
+func _spawn_security_guards() -> void:
+	if game_over or not security_units.is_empty():
+		return
+	for i in range(2):
+		var spawn_pos := player.global_position + Vector3((-0.85 if i == 0 else 0.85), -1.05, 4.0 + float(i) * 0.5)
+		var guard_data := _create_person(self,spawn_pos,ROOM_TYPES[2],i,room_index)
+		var guard: Node3D = guard_data.node
+		guard.name = "TrainStaff_%d" % i
+		var tag := Label3D.new()
+		tag.name = "StaffTag"
+		tag.text = "TRAIN STAFF"
+		tag.position = Vector3(0.0,1.45,0.0)
+		tag.font_size = 20
+		tag.billboard = BaseMaterial3D.BILLBOARD_ENABLED
+		tag.modulate = Color(1.0,0.82,0.32)
+		guard.add_child(tag)
+		security_units.append({"node":guard,"room":room_index,"speed":1.6 + float(security_alert_count) * 0.38})
+
+func _update_security(delta: float) -> void:
+	for unit in security_units:
+		var guard: Node3D = unit.node
+		if not is_instance_valid(guard):
+			continue
+		var target: Vector3 = player.global_position
+		var offset := target - guard.global_position
+		offset.y = 0.0
+		var speed := float(unit.get("speed", 1.6))
+		if offset.length() > 0.9:
+			guard.global_position += offset.normalized() * speed * delta
+			guard.look_at(Vector3(target.x,guard.global_position.y,target.z),Vector3.UP)
+		else:
+			_show_game_over("Train staff caught you!")
+			return
+
+func _show_game_over(reason: String) -> void:
+	if game_over:
+		return
+	game_over = true
+	player.velocity = Vector3.ZERO
+	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+	var panel := _make_panel("CAUGHT",Vector2(520,260))
+	var label := Label.new()
+	label.text = reason + "\nYour run is over."
+	label.position = Vector2(28,80)
+	label.size = Vector2(465,70)
+	label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	label.add_theme_font_size_override("font_size",22)
+	panel.add_child(label)
+	var restart := Button.new()
+	restart.text = "RESTART"
+	restart.position = Vector2(28,170)
+	restart.size = Vector2(465,48)
+	restart.pressed.connect(func(): get_tree().reload_current_scene())
+	panel.add_child(restart)
+
+func _physics_process(delta: float) -> void:
+	if game_over or menu_open or search_open or inventory_open:
+		player.velocity = Vector3.ZERO
+		return
+	var input_dir := Vector2(
+		Input.get_action_strength("move_right")-Input.get_action_strength("move_left"),
+		Input.get_action_strength("move_back")-Input.get_action_strength("move_forward")
+	)
+	var basis := player.global_transform.basis
+	var direction := (basis.x*input_dir.x + basis.z*input_dir.y).normalized()
+	var speed := 4.0 if Input.is_key_pressed(KEY_SHIFT) else 2.8
+	player.velocity.x = direction.x*speed
+	player.velocity.z = direction.z*speed
+	player.velocity.y -= 18.0*delta
+	player.move_and_slide()
+	# Keep the player within the train and within the generated track.
+	player.position.x = clampf(player.position.x,-3.45,3.45)
+	var calculated_room := maxi(0, int(floor((-player.position.z + ROOM_LENGTH * 0.5) / ROOM_LENGTH)))
+	if calculated_room != room_index:
+		_cancel_room_reports(room_index)
+		room_index = calculated_room
+		_ensure_rooms()
+
+func _input(event: InputEvent) -> void:
+	# Handle mouse motion before GUI controls can consume it.
+	if event is InputEventMouseMotion:
+		if Input.mouse_mode == Input.MOUSE_MODE_CAPTURED and not menu_open and not search_open and not inventory_open:
+			player.rotate_y(-event.relative.x * look_sens)
+			cam.rotate_x(-event.relative.y * look_sens)
+			cam.rotation.x = clampf(cam.rotation.x, -1.35, 1.35)
+		return
+
+	if event is InputEventKey and event.pressed and not event.echo:
+		if event.keycode == KEY_ESCAPE:
+			if search_open:
+				_close_search()
+			elif inventory_open:
+				_close_inventory()
+			elif menu_open:
+				_close_menu()
+			else:
+				_show_menu()
+			get_viewport().set_input_as_handled()
+			return
+		if not menu_open and not search_open:
+			if event.keycode == KEY_E or event.physical_keycode == KEY_E:
+				_interact()
+			match event.keycode:
+				KEY_I: _toggle_inventory()
+				KEY_F: _use_gadget()
+				KEY_1, KEY_2, KEY_3, KEY_4, KEY_5, KEY_6, KEY_7, KEY_8, KEY_9, KEY_0:
+					_select_slot(int(event.keycode) - KEY_1 if event.keycode != KEY_0 else 9)
+		get_viewport().set_input_as_handled()
+		return
+
+	if event is InputEventMouseButton:
+		if event.button_index == MOUSE_BUTTON_WHEEL_UP and event.pressed and not inventory_open and not search_open and not menu_open:
+			_cycle_slot(-1)
+			get_viewport().set_input_as_handled()
+		elif event.button_index == MOUSE_BUTTON_WHEEL_DOWN and event.pressed and not inventory_open and not search_open and not menu_open:
+			_cycle_slot(1)
+			get_viewport().set_input_as_handled()
+		elif event.button_index == MOUSE_BUTTON_RIGHT:
+			if menu_open or inventory_open or search_open:
+				return
+			if event.pressed:
+				if Input.mouse_mode != Input.MOUSE_MODE_CAPTURED:
+					Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
+				gun_out = true
+				gun_model.visible = true
+				_cancel_room_reports(room_index)
+			else:
+				gun_out = false
+				gun_model.visible = false
+			get_viewport().set_input_as_handled()
+		elif event.button_index == MOUSE_BUTTON_LEFT and event.pressed:
+			if menu_open or inventory_open or search_open:
+				return
+			if Input.mouse_mode != Input.MOUSE_MODE_CAPTURED:
+				Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
+			elif gun_out:
+				_fire_gun()
+			else:
+				_punch()
+			get_viewport().set_input_as_handled()
+
+
+func _create_fist_model() -> void:
+	fist_model = Node3D.new()
+	fist_model.name = "PlayerFist"
+	fist_model.position = Vector3(0.38, -0.34, -0.62)
+	fist_model.visible = false
+	cam.add_child(fist_model)
+	var fist := MeshInstance3D.new()
+	var fist_mesh := SphereMesh.new()
+	fist_mesh.radius = 0.13
+	fist_mesh.height = 0.22
+	fist.mesh = fist_mesh
+	fist.scale = Vector3(1.0, 0.85, 1.25)
+	fist.material_override = mat(Color(0.72,0.48,0.34),0.7)
+	fist_model.add_child(fist)
+
+func _punch() -> void:
+	if not is_instance_valid(fist_model):
+		_create_fist_model()
+	fist_model.visible = true
+	fist_model.position = Vector3(0.38,-0.34,-0.62)
+	var punch_tween := create_tween()
+	punch_tween.tween_property(fist_model, "position:z", -1.12, 0.09)
+	punch_tween.tween_property(fist_model, "position:z", -0.62, 0.16)
+	punch_tween.tween_callback(func(): fist_model.visible = false)
+	var origin: Vector3 = cam.global_position
+	var direction: Vector3 = -cam.global_transform.basis.z.normalized()
+	var best: Dictionary = {}
+	var best_distance := 999.0
+	for person in people:
+		if not is_instance_valid(person.node) or int(person.room) != room_index:
+			continue
+		var target: Vector3 = person.node.global_position + Vector3(0,0.75,0)
+		var offset: Vector3 = target - origin
+		var along: float = offset.dot(direction)
+		if along < 0.0 or along > 1.8:
+			continue
+		var miss: float = (origin + direction * along).distance_to(target)
+		if miss < 0.62 and along < best_distance:
+			best = person
+			best_distance = along
+	if not best.is_empty():
+		best.health = int(best.get("health",100)) - 25
+		if is_instance_valid(best.get("head")):
+			var head_node: Node3D = best.head
+			var original_rotation := head_node.rotation
+			var head_tween := create_tween()
+			head_tween.tween_property(head_node,"rotation",original_rotation + Vector3(-0.48,0.0,0.0),0.07)
+		head_tween.tween_property(head_node,"rotation",original_rotation,0.28).set_trans(Tween.TRANS_ELASTIC).set_ease(Tween.EASE_OUT)
+		_spawn_red_sparks(best.node.global_position + Vector3(0,0.75,0))
+		_say("You punched %s!" % str(best.name))
+		if int(best.health) <= 0:
+			var victim: Node3D = best.node
+			_cancel_person_report(best)
+			people.erase(best)
+			victim.queue_free()
+
+func _fire_gun() -> void:
+	if not inventory.has("Pistol"):
+		_say("You don't have a pistol.")
+		return
+	# A fired shot alerts every passenger, even if the shot misses.
+	shots_fired = true
+	shot_room = room_index
+	shot_position = player.global_position
+	for passenger in people:
+		if is_instance_valid(passenger.node):
+			passenger.looking = true
+			if int(passenger.room) == room_index and int(passenger.tier) >= 5 and not bool(passenger.armed_fired):
+				passenger.armed_timer = rng.randf_range(4.5,5.8)
+	_dispatch_security()
+	alert_label.text = "SHOT HEARD — STAFF RESPONDING"
+	alert_time = 3.0
+	gun_model.position.z = -0.08
+	var recoil := create_tween()
+	recoil.tween_property(gun_model, "position:z", 0.0, 0.12)
+	var origin: Vector3 = cam.global_position
+	var forward: Vector3 = -cam.global_transform.basis.z
+	var best_person: Dictionary = {}
+	var best_distance := 9999.0
+	for p in people:
+		if not is_instance_valid(p.node):
+			continue
+		var target_point: Vector3 = p.node.global_position + Vector3(0.0, 0.8, 0.0)
+		var offset: Vector3 = target_point - origin
+		var along := offset.dot(forward)
+		if along < 0.0 or along > 32.0:
+			continue
+		var closest_point: Vector3 = origin + forward * along
+		var miss_distance := closest_point.distance_to(target_point)
+		if miss_distance < 0.85 and along < best_distance:
+			best_distance = along
+			best_person = p
+	if best_person.is_empty():
+		_say("The shot missed.")
+		return
+	var hit_position: Vector3 = best_person.node.global_position + Vector3(0.0, 0.8, 0.0)
+	_spawn_red_sparks(hit_position)
+	var victim_name := str(best_person.name)
+	var victim_node: Node3D = best_person.node
+	var victim_room := int(best_person.room)
+	_cancel_person_report(best_person)
+	people.erase(best_person)
+	victim_node.queue_free()
+	_say("%s has been eliminated!" % victim_name)
+	var witnesses_left := 0
+	for other in people:
+		if is_instance_valid(other.node) and int(other.room) == victim_room:
+			witnesses_left += 1
+	if witnesses_left == 0:
+		_cancel_room_reports(victim_room)
+
+func _spawn_red_sparks(at_position: Vector3) -> void:
+	var particles := GPUParticles3D.new()
+	particles.name = "RedHitParticles"
+	particles.amount = 24
+	particles.lifetime = 0.58
+	particles.one_shot = true
+	particles.explosiveness = 1.0
+	var process_material := ParticleProcessMaterial.new()
+	process_material.direction = Vector3(0.0, 0.25, 0.0)
+	process_material.spread = 180.0
+	process_material.initial_velocity_min = 0.65
+	process_material.initial_velocity_max = 2.0
+	process_material.gravity = Vector3(0.0, -8.0, 0.0)
+	process_material.scale_min = 0.24
+	process_material.scale_max = 0.42
+	process_material.color = Color(1.0, 0.0, 0.015, 1.0)
+	particles.process_material = process_material
+	var droplet := SphereMesh.new()
+	droplet.radius = 0.18
+	droplet.height = 0.36
+	var droplet_material := StandardMaterial3D.new()
+	droplet_material.albedo_color = Color(0.95, 0.0, 0.02, 1.0)
+	droplet_material.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	droplet.material = droplet_material
+	particles.draw_pass_1 = droplet
+	particles.global_position = at_position
+	add_child(particles)
+	particles.emitting = true
+	get_tree().create_timer(1.2).timeout.connect(particles.queue_free)
+
+func _aimed_at_bag(max_distance: float = 4.2) -> Dictionary:
+	var origin: Vector3 = cam.global_position
+	var direction: Vector3 = -cam.global_transform.basis.z.normalized()
+	var screen_center := get_viewport().get_visible_rect().size * 0.5
+	var best: Dictionary = {}
+	var best_along := max_distance + 0.01
+	for p in people:
+		if not is_instance_valid(p.node) or int(p.room) != room_index:
+			continue
+		var bag_node := p.node.find_child(str(p.bag), true, false) as Node3D
+		if not is_instance_valid(bag_node):
+			continue
+		var to_bag: Vector3 = bag_node.global_position - origin
+		var along: float = to_bag.dot(direction)
+		if along < 0.0 or along > max_distance or along >= best_along:
+			continue
+		var screen_pos := cam.unproject_position(bag_node.global_position)
+		var screen_distance := screen_pos.distance_to(screen_center)
+		var closest: Vector3 = origin + direction * along
+		var sideways_distance := closest.distance_to(bag_node.global_position)
+		if screen_distance <= 78.0 or sideways_distance <= 0.78:
+			best = p
+			best_along = along
+	return best
+
+func _update_interaction_prompt() -> void:
+	var aimed := _aimed_at_bag(4.2)
+	if aimed.is_empty():
+		interaction_label.visible = false
+		return
+	interaction_label.text = "[E] Check bag"
+	interaction_label.visible = true
+
+func _interact() -> void:
+	var aimed := _aimed_at_bag(4.2)
+	if not aimed.is_empty():
+		_open_search(aimed)
+		return
+	_say("Get closer and point at a bag to check it.")
+
+func _open_search(p: Dictionary, count_notice := true) -> void:
+	gun_out = false
+	if is_instance_valid(gun_model):
+		gun_model.visible = false
+	selected_person = p
+	search_items = p.contents.duplicate()
+	search_cash = int(p.cash)
+	search_open = true
+	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+	search_panel = _make_panel("%s's %s" % [p.name,p.bag],Vector2(520,420))
+	var info := Label.new()
+	info.text = "TIER %d   •   CASH $%d" % [p.tier,search_cash]
+	info.position = Vector2(22,55)
+	info.size = Vector2(475,60)
+	info.add_theme_font_size_override("font_size",16)
+	search_panel.add_child(info)
+	var y := 130
+	if search_items.is_empty():
+		var empty := Label.new()
+		empty.text = "Nothing useful in here."
+		empty.position = Vector2(28,y)
+		search_panel.add_child(empty)
+	for item in search_items:
+		var b := Button.new()
+		b.text = "Take: "+item
+		b.position = Vector2(25,y)
+		b.size = Vector2(470,38)
+		b.pressed.connect(_take_item.bind(item))
+		search_panel.add_child(b)
+		y += 47
+	var take_cash := Button.new()
+	take_cash.text = "Take cash  ($%d)" % search_cash
+	take_cash.position = Vector2(25,330)
+	take_cash.size = Vector2(220,42)
+	take_cash.pressed.connect(_take_cash)
+	search_panel.add_child(take_cash)
+	var leave := Button.new()
+	leave.text = "Close"
+	leave.position = Vector2(270,330)
+	leave.size = Vector2(225,42)
+	leave.pressed.connect(_close_search)
+	search_panel.add_child(leave)
+	if count_notice and not gun_out and not bool(p.sleepy):
+		for other in people:
+			if other == p or not is_instance_valid(other.node):
+				continue
+			if int(other.room) != room_index or not bool(other.looking) or bool(other.sleepy):
+				continue
+			if other.node.global_position.distance_to(player.global_position) < 5.0:
+				_start_person_report(other)
+				break
+
+func _take_item(item: String) -> void:
+	if inventory.size()>=SLOT_COUNT:
+		_say("Inventory full. Open I to make room.")
+		return
+	inventory.append(item)
+	search_items.erase(item)
+	selected_person.contents.erase(item)
+	_say("Added "+item+" to your inventory.")
+	_refresh_search()
+
+func _take_cash() -> void:
+	money += search_cash
+	selected_person.cash = 0
+	search_cash = 0
+	_say("Collected the cash.")
+	_refresh_search()
+
+func _refresh_search() -> void:
+	if is_instance_valid(search_panel): search_panel.queue_free()
+	search_open=false
+	_open_search(selected_person, false)
+
+func _close_search() -> void:
+	if is_instance_valid(search_panel): search_panel.queue_free()
+	search_open = false
+	if not menu_open:
+		Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
+
+func _toggle_inventory() -> void:
+	if inventory_open: _close_inventory()
+	else: _open_inventory()
+
+func _open_inventory() -> void:
+	inventory_open = true
+	gun_out = false
+	if is_instance_valid(gun_model):
+		gun_model.visible = false
+	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+	inventory_panel=_make_panel("INVENTORY  •  $%d" % money,Vector2(520,470))
+	var hint := Label.new()
+	hint.text="10 slots. Select an item to equip it; clicking a slot again can discard it."
+	hint.position=Vector2(22,55)
+	hint.size=Vector2(475,45)
+	inventory_panel.add_child(hint)
+	for i in range(SLOT_COUNT):
+		var b:=Button.new()
+		var item := inventory[i] if i<inventory.size() else "— Empty —"
+		b.text="%d. %s" % [i+1,item]
+		b.position=Vector2(25,105+i*31)
+		b.size=Vector2(465,28)
+		b.pressed.connect(_inventory_slot.bind(i))
+		inventory_panel.add_child(b)
+	var close:=Button.new()
+	close.text="Close"
+	close.position=Vector2(25,425)
+	close.size=Vector2(465,32)
+	close.pressed.connect(_close_inventory)
+	inventory_panel.add_child(close)
+
+func _inventory_slot(i: int) -> void:
+	if i<inventory.size():
+		_say("Selected: "+inventory[i])
+	_close_inventory()
+
+func _close_inventory() -> void:
+	if is_instance_valid(inventory_panel): inventory_panel.queue_free()
+	inventory_open = false
+	if not menu_open:
+		Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
+
+func _select_slot(i: int) -> void:
+	if i<inventory.size(): _say("Selected slot %d: %s" % [i+1,inventory[i]])
+
+func _cycle_slot(direction: int) -> void:
+	if inventory.is_empty(): return
+	_say("Inventory: "+inventory[rng.randi_range(0,inventory.size()-1)])
+
+func _use_gadget() -> void:
+	if inventory.has("Noise puck"):
+		inventory.erase("Noise puck")
+		for p in people:
+			if is_instance_valid(p.node) and absf(p.node.global_position.z-player.global_position.z)<14:
+				p.looking=true
+		_say("The harmless noise puck draws nearby passengers' attention.")
+	elif inventory.has("Pocket viewer"):
+		camera_gadget_count += 1
+		_say("Pocket viewer: no remote cameras placed yet.")
+	elif inventory.has("Service pass"):
+		rating=maxf(0.0,rating-1.0)
+		inventory.erase("Service pass")
+		_say("The service pass helps you blend in. Suspicion reduced.")
+	else:
+		_say("No usable gadget selected.")
+
+func _say(msg: String) -> void:
+	popup_label.text = msg.left(54)
+	message_time = 2.5
+
+func _update_hud() -> void:
+	var typ: Dictionary = ROOM_TYPES[1]
+	for p in people:
+		if int(p.room)==room_index:
+			# Room tier is reflected by people; label is set from generated room title below.
+			pass
+	room_label.text="CAR %d   •   SUSPICION %.1f/5" % [room_index+1,rating]
+	status_label.text="Health %d   |   Cash $%d   |   Slots %d/10" % [int(energy),money,inventory.size()]
+
+func _exit_tree() -> void:
+	pass
+
+func _ready_input_actions() -> void:
+	pass
+
+func _input_map_setup() -> void:
+	pass
+
+func _setup_input_actions() -> void:
+	_add_key("move_forward",KEY_W)
+	_add_key("move_back",KEY_S)
+	_add_key("move_left",KEY_A)
+	_add_key("move_right",KEY_D)
+
+func _add_key(action: String, key: Key) -> void:
+	if not InputMap.has_action(action): InputMap.add_action(action)
+	var ev:=InputEventKey.new()
+	ev.physical_keycode=key
+	InputMap.action_add_event(action,ev)
