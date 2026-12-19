@@ -3,7 +3,7 @@ const ROOM_LENGTH := 14.0
 const ROOM_WIDTH := 8.0
 const ROOM_HEIGHT := 4.0
 const ROOM_TYPES := [
-	{"name":"Budget", "weight":18, "value":1, "cash":[3,18], "loot":["Old ticket","Toothbrush","Loose change","Snack wrapper"]},
+	{"name":"Budget", "weight":18, "value":1, "cash":[3,18], "loot":["Old ticket","Toothbrush","Loose change","Snack wrapper","Smoke bomb"]},
 	{"name":"Standard", "weight":30, "value":2, "cash":[8,45], "loot":["Phone charger","Snack","Small keepsake","Coin purse"]},
 	{"name":"Comfort", "weight":27, "value":3, "cash":[20,85], "loot":["Power bank","Watch","First-aid pouch","Quality headphones"]},
 	{"name":"Premium", "weight":15, "value":4, "cash":[50,160], "loot":["Camera","Silver ring","Gift card","Compact toolkit"]},
@@ -32,6 +32,7 @@ const WORK_SUIT_COLORS := {
 var gun_cock_audio: AudioStreamPlayer
 var shoot_audio: AudioStreamPlayer
 var train_audio: AudioStreamPlayer
+var smoke=0
 var punch_audio: AudioStreamPlayer
 var suspicion_idle_time := 0.0
 var shots_heard_timer := 0.0
@@ -70,6 +71,7 @@ var energy := 100.0
 var selected_person: Dictionary = {}
 var search_items: Array[String] = []
 var search_cash := 0
+var Bombs = 0
 var search_open := false
 var inventory_open := false
 var menu_open := true
@@ -1190,6 +1192,97 @@ func _spawn_security_guards() -> void:
 			"speed": 0.65
 		})
 
+
+
+
+
+func _spawn_smoke_visual() -> void:
+	var room: Node3D = room_nodes.get(room_index) as Node3D
+	if not is_instance_valid(room):
+		return
+
+	var directions := [
+		Vector3(1.0, 0.12, 0.3),
+		Vector3(-1.0, 0.08, -0.4),
+		Vector3(0.3, 0.1, -1.0),
+		Vector3(-0.4, 0.15, 1.0)
+	]
+
+	for i in range(4):
+		smoke=1
+		var particles := GPUParticles3D.new()
+		particles.name = "TemporarySmokeVisual"
+		particles.amount = 240
+		particles.lifetime = 7.0
+		particles.one_shot = true
+		particles.explosiveness = 0.0
+		particles.randomness = 0.65
+
+		var process_material := ParticleProcessMaterial.new()
+		process_material.emission_shape = ParticleProcessMaterial.EMISSION_SHAPE_BOX
+		process_material.emission_box_extents = Vector3(3.7, 1.7, 6.5)
+		process_material.direction = directions[i].normalized()
+		process_material.spread = 180.0
+		process_material.initial_velocity_min = 0.15
+		process_material.initial_velocity_max = 0.65
+		process_material.gravity = Vector3(0.0, 0.12, 0.0)
+		process_material.damping_min = 0.25
+		process_material.damping_max = 0.8
+		process_material.scale_min = 1.0
+		process_material.scale_max = 2.0
+
+		# White smoke that fades in and out.
+		var white := Color(0.85, 0.86, 0.88)
+
+		var fade := Gradient.new()
+		fade.add_point(0.0, Color(white.r, white.g, white.b, 0.0))
+		fade.add_point(0.2, Color(white.r, white.g, white.b, 0.65))
+		fade.add_point(0.65, Color(white.r, white.g, white.b, 0.65))
+		fade.add_point(1.0, Color(white.r, white.g, white.b, 0.0))
+
+		var fade_texture := GradientTexture1D.new()
+		fade_texture.gradient = fade
+		process_material.color_ramp = fade_texture
+
+		particles.process_material = process_material
+
+		var cloud := SphereMesh.new()
+		cloud.radius = 0.55
+		cloud.height = 1.1
+		cloud.radial_segments = 8
+		cloud.rings = 4
+
+		var cloud_material := StandardMaterial3D.new()
+		cloud_material.albedo_color = Color(white.r, white.g, white.b, 0.65)
+		cloud_material.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		cloud_material.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		cloud_material.billboard_mode = BaseMaterial3D.BILLBOARD_ENABLED
+		cloud_material.depth_draw_mode = BaseMaterial3D.DEPTH_DRAW_DISABLED
+		cloud.material = cloud_material
+
+		particles.draw_pass_1 = cloud
+
+		particles.position = Vector3(
+			rng.randf_range(-0.5, 0.5),
+			ROOM_HEIGHT / 2.0,
+			rng.randf_range(-0.5, 0.5)
+		)
+
+		particles.visibility_aabb = AABB(
+			Vector3(-5, -2, -8),
+			Vector3(10, 8, 16)
+		)
+
+		room.add_child(particles)
+		particles.emitting = true
+
+		get_tree().create_timer(8.0).timeout.connect(
+			func():
+				if is_instance_valid(particles):
+					particles.queue_free()
+					smoke=0
+		)
+
 func _update_security(delta: float) -> void:
 	if rating <= 0.0:
 		_dismiss_security()
@@ -1340,8 +1433,6 @@ func _input(event: InputEvent) -> void:
 			match event.keycode:
 				KEY_I: _toggle_inventory()
 				KEY_F: _use_gadget()
-				KEY_1, KEY_2, KEY_3, KEY_4, KEY_5, KEY_6, KEY_7, KEY_8, KEY_9, KEY_0:
-					_select_slot(int(event.keycode) - KEY_1 if event.keycode != KEY_0 else 9)
 
 		get_viewport().set_input_as_handled()
 		return
@@ -1494,43 +1585,44 @@ func _staff_sees_player(guard: Node3D) -> bool:
 	return forward.dot(offset.normalized()) > 0.35
 
 func _report_punch_witnesses(victim: Dictionary) -> void:
-	var victim_room := int(victim.get("room", room_index))
-	var witnesses: Array[Dictionary] = []
+	if smoke==0:
+		var victim_room := int(victim.get("room", room_index))
+		var witnesses: Array[Dictionary] = []
 
-	for person in people:
-		if person == victim or not is_instance_valid(person.get("node")):
-			continue
+		for person in people:
+			if person == victim or not is_instance_valid(person.get("node")):
+				continue
 
-		if int(person.get("room", -999)) != victim_room:
-			continue
+			if int(person.get("room", -999)) != victim_room:
+				continue
 
-		if bool(person.get("sleepy", false)):
-			continue
+			if bool(person.get("sleepy", false)):
+				continue
 
-		var is_watching := (
-			bool(person.get("looking", false))
-			or bool(person.get("idle_watch_active", false))
-			or bool(person.get("idle_look_active", false))
-		)
+			var is_watching := (
+				bool(person.get("looking", false))
+				or bool(person.get("idle_watch_active", false))
+				or bool(person.get("idle_look_active", false))
+			)
 
-		if not is_watching:
-			continue
+			if not is_watching:
+				continue
 
-		if person.node.global_position.distance_to(player.global_position) <= 9.0:
-			witnesses.append(person)
+			if person.node.global_position.distance_to(player.global_position) <= 9.0:
+				witnesses.append(person)
 
-	if witnesses.is_empty():
-		return
+		if witnesses.is_empty():
+			return
 
-	# 50% chance that a witnessed incident results in a report.
-	if rng.randf() >= 0.5:
-		return
+		# 50% chance that a witnessed incident results in a report.
+		if rng.randf() >= 0.5:
+			return
 
-	witnesses.shuffle()
-	var report_count := mini(witnesses.size(), rng.randi_range(1, 2))
+		witnesses.shuffle()
+		var report_count := mini(witnesses.size(), rng.randi_range(1, 2))
 
-	for i in range(report_count):
-		_start_person_report(witnesses[i], true)
+		for i in range(report_count):
+			_start_person_report(witnesses[i], true)
 func _on_player_left_room(previous_room: int) -> void:
 	if not bool(threatened_rooms.get(previous_room, false)):
 		return
@@ -1975,36 +2067,37 @@ func _open_search(p: Dictionary, count_notice := true) -> void:
 
 
 func _report_pickpocket_witness(target: Dictionary) -> void:
-	var watching: Array[Dictionary] = []
+	if smoke==0:
+		var watching: Array[Dictionary] = []
 
-	for other in people:
-		if other == target or not is_instance_valid(other.get("node")):
-			continue
+		for other in people:
+			if other == target or not is_instance_valid(other.get("node")):
+				continue
 
-		if int(other.get("room", -999)) != room_index:
-			continue
+			if int(other.get("room", -999)) != room_index:
+				continue
 
-		if bool(other.get("sleepy", false)):
-			continue
+			if bool(other.get("sleepy", false)):
+				continue
 
-		var is_watching := (
-			bool(other.get("looking", false))
-			or bool(other.get("idle_watch_active", false))
-			or bool(other.get("idle_look_active", false))
-		)
+			var is_watching := (
+				bool(other.get("looking", false))
+				or bool(other.get("idle_watch_active", false))
+				or bool(other.get("idle_look_active", false))
+			)
 
-		if not is_watching:
-			continue
+			if not is_watching:
+				continue
 
-		if other.node.global_position.distance_to(player.global_position) <= 9.0:
-			watching.append(other)
+			if other.node.global_position.distance_to(player.global_position) <= 9.0:
+				watching.append(other)
 
-	if watching.is_empty():
-		return
+		if watching.is_empty():
+			return
 
-	if rng.randf() < 0.5:
-		watching.shuffle()
-		_start_person_report(watching[0], true)
+		if rng.randf() < 0.5:
+			watching.shuffle()
+			_start_person_report(watching[0], true)
 func _take_item(item: String) -> void:
 	if inventory.size() >= SLOT_COUNT:
 		_say("Inventory full. Open I to make room.")
@@ -2133,6 +2226,10 @@ func _use_gadget() -> void:
 		"Pocket viewer":
 			camera_gadget_count += 1
 			_say("Pocket viewer: no remote cameras placed yet.")
+		"Smoke bomb":
+			Bombs -=1
+			_spawn_smoke_visual()
+			_say("You set off the bomb.")
 
 		"Service pass":
 			rating = maxf(0.0, rating - 1.0)
