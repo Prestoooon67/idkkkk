@@ -384,12 +384,41 @@ func _choose_room_type() -> Dictionary:
 		if pick <= 0: return t
 	return ROOM_TYPES[1]
 
+
 func _ensure_rooms() -> void:
-	for idx in range(room_index-1,room_index+3):
+	# Keep the previous room, current room, and two rooms ahead.
+	for idx in range(room_index - 1, room_index + 3):
 		if not room_nodes.has(idx):
 			var typ: Dictionary = ROOM_TYPES[1] if idx == 0 else _choose_room_type()
-			_generate_room(idx,typ)
+			_generate_room(idx, typ)
+
+	# Remove rooms that are now too far behind.
+	var old_rooms: Array = []
+
+	for room_id in room_nodes.keys():
+		if int(room_id) < room_index - 1:
+			old_rooms.append(room_id)
+
+	for room_id in old_rooms:
+		var old_room: Node3D = room_nodes[room_id]
+
+		if is_instance_valid(old_room):
+			old_room.queue_free()
+
+		room_nodes.erase(room_id)
+
+	# Remove passenger references belonging to deleted rooms.
+	for i in range(people.size() - 1, -1, -1):
+		if int(people[i].get("room", -1)) < room_index - 1:
+			people.remove_at(i)
+
+	# Keep the outside-tree list clean too.
+	for i in range(exterior.size() - 1, -1, -1):
+		if not is_instance_valid(exterior[i]):
+			exterior.remove_at(i)
+
 	_update_hud()
+
 
 func _generate_room(idx: int, typ: Dictionary) -> void:
 	var root := Node3D.new()
@@ -753,43 +782,36 @@ func _animate_train(delta: float) -> void:
 
 
 
+
 func _update_people(delta: float) -> void:
 	for p in people:
-		if not is_instance_valid(p.node):
+		var person_node := p.get("node") as Node3D
+		if not is_instance_valid(person_node):
 			continue
 
-		var head: Node3D = p.head
-		var same_room := int(p.room) == room_index
-		var distance: float = p.node.global_position.distance_to(player.global_position)
+		var head := p.get("head") as Node3D
+		var same_room := int(p.get("room", -1)) == room_index
+		var distance := person_node.global_position.distance_to(player.global_position)
 
-		# Initialize persistent passenger states.
-		if not p.has("scared"):
-			p["scared"] = false
+		# Initialize passenger states.
 		if not p.has("idle_look_timer"):
-			p["idle_look_timer"] = rng.randf_range(0.2, 1.0)
+			p["idle_look_timer"] = rng.randf_range(1.5, 4.0)
+		if not p.has("idle_look_duration"):
+			p["idle_look_duration"] = 0.0
+		if not p.has("idle_look_active"):
+			p["idle_look_active"] = false
 		if not p.has("idle_look_y"):
 			p["idle_look_y"] = 0.0
-
-		# Seeing the gun permanently scares passengers until you leave.
-		if same_room and gun_out:
-			p["scared"] = true
-			p["looking"] = true
-
-		if not same_room:
+		if not p.has("scared"):
 			p["scared"] = false
+
+		# Reset casual glances when the player leaves the car.
+		if not same_room:
+			p["idle_look_active"] = false
+			p["idle_look_timer"] = rng.randf_range(1.5, 4.0)
 			p["looking"] = false
 
-		# Scared passengers keep their frightened expression.
-		var mouth_mesh: BoxMesh = null
-		if is_instance_valid(p.get("mouth")):
-			mouth_mesh = p["mouth"].mesh as BoxMesh
-
-		if mouth_mesh != null:
-			if bool(p.get("scared", false)):
-				mouth_mesh.size = Vector3(0.075, 0.09, 0.035)
-			else:
-				mouth_mesh.size = Vector3(0.16, 0.028, 0.03)
-
+		# Work out whether this passenger is paying attention.
 		var attention_chance := 0.0
 
 		if rating >= 2.0 and rating < 3.0:
@@ -799,81 +821,60 @@ func _update_people(delta: float) -> void:
 		elif rating >= 4.0:
 			attention_chance = 0.85 + (rating - 4.0) * 0.15
 
-		if bool(p.get("scared", false)):
-			p.looking = true
-		elif same_room:
-			p.last_look = float(p.last_look) - delta
+		if same_room:
+			p["last_look"] = float(p.get("last_look", 3.0)) - delta
 
-			if p.last_look <= 0.0:
-				p.last_look = rng.randf_range(1.2, 2.8)
-				p.looking = rng.randf() < attention_chance
-		else:
-			p.looking = false
+			if float(p["last_look"]) <= 0.0:
+				p["last_look"] = rng.randf_range(2.0, 5.0)
+				p["looking"] = rng.randf() < attention_chance
 
-		# Passengers occasionally glance around independently.
-		if same_room and not bool(p.get("scared", false)) and not bool(p.looking):
-			p["idle_look_timer"] = float(p["idle_look_timer"]) - delta
+		# Randomly glance at the player, independently of attention.
+		if same_room and not bool(p.get("scared", false)) and not bool(p.get("looking", false)) and distance < 9.0:
+			if not bool(p["idle_look_active"]):
+				p["idle_look_timer"] = float(p["idle_look_timer"]) - delta
 
-			if float(p["idle_look_timer"]) <= 0.0:
-				p["idle_look_timer"] = rng.randf_range(1.0, 2.5)
-				p["idle_look_y"] = rng.randf_range(-0.65, 0.65)
-
-		if is_instance_valid(head):
-			if bool(p.looking) and same_room and distance < 12.0:
-				head.look_at(player.global_position + Vector3(0.0, 0.7, 0.0), Vector3.UP)
+				if float(p["idle_look_timer"]) <= 0.0:
+					p["idle_look_active"] = true
+					p["idle_look_duration"] = rng.randf_range(1.5, 3.2)
 			else:
-				var target_y := float(p.get("idle_look_y", 0.0))
-				head.rotation.y = lerp_angle(head.rotation.y, target_y, delta * 2.5)
+				p["idle_look_duration"] = float(p["idle_look_duration"]) - delta
 
-		# High suspicion can still cause passengers to report you.
-		if rating >= 4.0 and same_room and distance < 8.0 and bool(p.looking) and not bool(p.hostile_triggered):
-			p.hostile_triggered = true
-			_start_person_report(p)
+				if float(p["idle_look_duration"]) <= 0.0:
+					p["idle_look_active"] = false
+					p["idle_look_timer"] = rng.randf_range(3.0, 7.0)
 
-		# Reports continue even after leaving the room.
-		if float(p.report_timer) >= 0.0:
-			p.report_timer = maxf(0.0, float(p.report_timer) - delta)
+		# Smooth head movement.
+		if is_instance_valid(head):
+			if same_room and distance < 12.0 and (bool(p.get("looking", false)) or bool(p.get("idle_look_active", false))):
+				var direction := player.global_position + Vector3(0.0, 0.7, 0.0) - head.global_position
+				var local_direction := person_node.global_transform.basis.inverse() * direction
+				var target_yaw := atan2(-local_direction.x, -local_direction.z)
+
+				head.rotation.y = lerp_angle(
+					head.rotation.y,
+					target_yaw,
+					minf(1.0, delta * 3.5)
+				)
+			else:
+				head.rotation.y = lerp_angle(
+					head.rotation.y,
+					0.0,
+					minf(1.0, delta * 3.0)
+				)
+
+		# High suspicion can cause a passenger to report.
+		if rating >= 4.0 and same_room and distance < 8.0:
+			if bool(p.get("looking", false)) and not bool(p.get("hostile_triggered", false)):
+				p["hostile_triggered"] = true
+				_start_person_report(p)
+
+		# Update existing reports.
+		if float(p.get("report_timer", -1.0)) >= 0.0:
+			p["report_timer"] = maxf(0.0, float(p["report_timer"]) - delta)
 			_update_report_phone(p)
 
-			if float(p.report_timer) <= 0.0:
+			if float(p["report_timer"]) <= 0.0:
 				_complete_person_report(p)
-
-		if not same_room:
-			if float(p.armed_timer) >= 0.0:
-				p.armed_timer = -1.0
-
-			if is_instance_valid(p.weapon_node):
-				p.weapon_node.queue_free()
-
-			p.weapon_node = null
-			continue
-
-		if shots_fired and int(p.tier) >= 5 and not bool(p.armed_fired) and float(p.armed_timer) < 0.0:
-			p.armed_timer = rng.randf_range(4.5, 5.8)
-
-			var blaster := MeshInstance3D.new()
-			blaster.name = "PassengerBlaster"
-
-			var blaster_mesh := BoxMesh.new()
-			blaster_mesh.size = Vector3(0.10, 0.09, 0.28)
-			blaster.mesh = blaster_mesh
-			blaster.position = Vector3(0.42, 0.42, -0.34)
-			blaster.material_override = mat(Color(0.012, 0.014, 0.018), 0.72, 0.0)
-
-			p.node.add_child(blaster)
-			p.weapon_node = blaster
-
-		if float(p.armed_timer) >= 0.0 and not bool(p.armed_fired):
-			p.armed_timer = maxf(0.0, float(p.armed_timer) - delta)
-
-			if p.armed_timer <= 0.0:
-				p.armed_fired = true
-				energy = maxf(0.0, energy - 12.0)
-				_show_player_hit()
-
-				if energy <= 0.0:
-					_show_game_over("You were killed.")
-					return
 
 	if rating >= 4.0 and speaker_cooldown <= 0.0:
 		alert_label.text = "STAFF ALERT"
