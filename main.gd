@@ -420,6 +420,65 @@ func _ensure_rooms() -> void:
 	_update_hud()
 
 
+func _update_passenger_gaze(p: Dictionary, delta: float, same_room: bool, distance: float) -> void:
+	var head := p.get("head") as Node3D
+	var person := p.get("node") as Node3D
+
+	if not is_instance_valid(head) or not is_instance_valid(person):
+		return
+
+	if not p.has("idle_watch_timer"):
+		p["idle_watch_timer"] = rng.randf_range(2.0, 6.0)
+	if not p.has("idle_watch_duration"):
+		p["idle_watch_duration"] = 0.0
+	if not p.has("idle_watch_active"):
+		p["idle_watch_active"] = false
+	if not p.has("idle_look_y"):
+		p["idle_look_y"] = 0.0
+
+	if not same_room or distance >= 9.0:
+		p["idle_watch_active"] = false
+		return
+
+	if bool(p.get("scared", false)) or bool(p.get("looking", false)):
+		return
+
+	if bool(p["idle_watch_active"]):
+		p["idle_watch_duration"] = float(p["idle_watch_duration"]) - delta
+
+		if float(p["idle_watch_duration"]) <= 0.0:
+			p["idle_watch_active"] = false
+			p["idle_watch_timer"] = rng.randf_range(3.0, 7.0)
+			p["idle_look_y"] = rng.randf_range(-0.5, 0.5)
+	else:
+		p["idle_watch_timer"] = float(p["idle_watch_timer"]) - delta
+
+		if float(p["idle_watch_timer"]) <= 0.0:
+			if rng.randf() < 0.45:
+				p["idle_watch_active"] = true
+				p["idle_watch_duration"] = rng.randf_range(1.8, 3.5)
+			else:
+				p["idle_look_y"] = rng.randf_range(-0.65, 0.65)
+				p["idle_watch_timer"] = rng.randf_range(2.0, 4.0)
+
+	if bool(p["idle_watch_active"]):
+		var target := player.global_position + Vector3(0.0, 0.7, 0.0)
+		var direction := target - head.global_position
+		var local_direction := person.global_transform.basis.inverse() * direction
+		var target_yaw := atan2(-local_direction.x, -local_direction.z)
+
+		head.rotation.y = lerp_angle(
+			head.rotation.y,
+			target_yaw,
+			minf(1.0, delta * 3.0)
+		)
+	else:
+		head.rotation.y = lerp_angle(
+			head.rotation.y,
+			float(p["idle_look_y"]),
+			minf(1.0, delta * 2.5)
+		)
+
 func _generate_room(idx: int, typ: Dictionary) -> void:
 	var root := Node3D.new()
 	root.name = "Room_%d_%s" % [idx,typ.name.replace(" ","")]
@@ -795,7 +854,11 @@ func _update_people(delta: float) -> void:
 
 		# Initialize passenger states.
 		if not p.has("idle_look_timer"):
-			p["idle_look_timer"] = rng.randf_range(1.5, 4.0)
+			p["idle_look_timer"] = rng.randf_range(2.0, 5.0)
+		if not p.has("idle_watch_active"):
+			p["idle_watch_active"] = false
+		if not p.has("idle_watch_duration"):
+			p["idle_watch_duration"] = 0.0
 		if not p.has("idle_look_duration"):
 			p["idle_look_duration"] = 0.0
 		if not p.has("idle_look_active"):
