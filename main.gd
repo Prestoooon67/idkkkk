@@ -3,10 +3,10 @@ const ROOM_LENGTH := 14.0
 const ROOM_WIDTH := 8.0
 const ROOM_HEIGHT := 4.0
 const ROOM_TYPES := [
-	{"name":"Budget", "weight":18, "value":1, "cash":[3,18], "loot":["Old ticket","Toothbrush","Loose change","Snack wrapper","Smoke bomb"]},
+	{"name":"Budget", "weight":18, "value":1, "cash":[3,18], "loot":["Old ticket","Toothbrush","Loose change","Snack wrapper"]},
 	{"name":"Standard", "weight":30, "value":2, "cash":[8,45], "loot":["Phone charger","Snack","Small keepsake","Coin purse"]},
 	{"name":"Comfort", "weight":27, "value":3, "cash":[20,85], "loot":["Power bank","Watch","First-aid pouch","Quality headphones"]},
-	{"name":"Premium", "weight":15, "value":4, "cash":[50,160], "loot":["Camera","Silver ring","Gift card","Compact toolkit"]},
+	{"name":"Premium", "weight":15, "value":4, "cash":[50,160], "loot":["Camera","Silver ring","Gift card","Compact toolkit","Smoke bomb"]},
 	{"name":"First Class", "weight":8, "value":5, "cash":[100,300], "loot":["Tablet","Gold-plated pen","Rare collectible","Designer wallet"]},
 	{"name":"Royal Suite", "weight":2, "value":6, "cash":[250,650], "loot":["Antique watch","Rare jewel","Luxury timepiece","Collector coin"]}
 ]
@@ -45,6 +45,13 @@ var world_env: WorldEnvironment
 var hud: CanvasLayer
 var hud_root: Control
 var hud_scale := 1.0
+var roaming_walk_time: float = 0.0
+var roaming_sit_time: float = 0.0
+var roaming_rooms: Dictionary = {}
+
+const ROAMING_START_TIME: float = 10.0
+const ROAMING_SIT_RESET_TIME: float = 5.0
+const ROAMING_SUSPICION_RATE: float = 0.025
 var menu_panel: Panel
 var inventory_panel: Panel
 var search_panel: Panel
@@ -828,7 +835,10 @@ func _process(delta: float) -> void:
 		shots_fired = shots_heard_timer > 0.0
 
 	if not menu_open and not game_over:
-		_update_suspicion_decay(delta)
+		var roaming_active: bool = _update_roaming_suspicion(delta)
+
+		if not roaming_active:
+			_update_suspicion_decay(delta)
 
 	if message_time <= 0.0:
 		popup_label.text = ""
@@ -854,8 +864,39 @@ func _process(delta: float) -> void:
 		alert_label.text = "STAFF ANNOUNCEMENT"
 		speaker_cooldown = 28.0
 		_say("Everyone looks over.")
+		
+func _update_roaming_suspicion(delta: float) -> bool:
+	if not is_instance_valid(player):
+		return false
 
+	if is_sitting:
+		roaming_sit_time += delta
 
+		if roaming_sit_time >= ROAMING_SIT_RESET_TIME:
+			roaming_walk_time = 0.0
+			roaming_rooms.clear()
+
+		return false
+
+	roaming_sit_time = 0.0
+
+	var real_velocity: Vector3 = player.get_real_velocity()
+	var horizontal_speed: float = Vector2(
+		real_velocity.x,
+		real_velocity.z
+	).length()
+
+	if horizontal_speed < 0.35:
+		return false
+
+	roaming_walk_time += delta
+	roaming_rooms[room_index] = true
+
+	if roaming_walk_time >= ROAMING_START_TIME and roaming_rooms.size() >= 2:
+		rating = minf(5.0, rating + ROAMING_SUSPICION_RATE * delta)
+		suspicion_idle_time = 0.0
+
+	return true
 func _mark_suspicious_action(amount: float = 0.0) -> void:
 	# Actions alone do not increase suspicion.
 	# Suspicion increases only when a passenger completes a report.
@@ -865,21 +906,28 @@ func _update_suspicion_decay(delta: float) -> void:
 	if rating <= 0.0:
 		rating = 0.0
 		suspicion_idle_time = 0.0
+
 		if not security_units.is_empty():
 			_dismiss_security()
+
 		return
+
 	suspicion_idle_time += delta
+
 	if suspicion_idle_time >= SUSPICION_DECAY_DELAY:
-		rating = maxf(0.0,rating - SUSPICION_DECAY_RATE * delta)
+		rating = maxf(0.0, rating - SUSPICION_DECAY_RATE * delta)
+
 		if rating <= 0.001:
 			rating = 0.0
 			_dismiss_security()
 
 func _dismiss_security() -> void:
 	for unit in security_units:
-		var guard := unit.get("node") as Node3D
+		var guard: Node3D = unit.get("node") as Node3D
+
 		if is_instance_valid(guard):
 			guard.queue_free()
+
 	security_units.clear()
 	security_dispatched = false
 	security_spawn_pending = false
@@ -1099,38 +1147,61 @@ func _dispatch_security() -> void:
 	shot_position = player.global_position
 	get_tree().create_timer(1.2).timeout.connect(_spawn_security_guards)
 	
+
 func _report_pickpocket_witness(target: Dictionary) -> void:
-	if smoke == 0:
-		var watching: Array[Dictionary] = []
+	if smoke != 0:
+		return
 
-		for other in people:
-			if other == target or not is_instance_valid(other.get("node")):
-				continue
+	if not is_instance_valid(target.get("node")):
+		return
 
-			if int(other.get("room", -999)) != room_index:
-				continue
+	# The victim always reports if they are watching the player.
+	var victim_is_watching: bool = (
+		bool(target.get("looking", false))
+		or bool(target.get("idle_watch_active", false))
+		or bool(target.get("idle_look_active", false))
+	)
 
-			if bool(other.get("sleepy", false)):
-				continue
+	if (
+		victim_is_watching
+		and not bool(target.get("sleepy", false))
+		and int(target.get("room", -999)) == room_index
+		and target.node.global_position.distance_to(player.global_position) <= 9.0
+	):
+		_start_person_report(target, true)
 
-			var is_watching := (
-				bool(other.get("looking", false))
-				or bool(other.get("idle_watch_active", false))
-				or bool(other.get("idle_look_active", false))
-			)
+	# Other passengers still have a 50% chance to report.
+	var watching: Array[Dictionary] = []
 
-			if not is_watching:
-				continue
+	for other in people:
+		if other == target or not is_instance_valid(other.get("node")):
+			continue
 
-			if other.node.global_position.distance_to(player.global_position) <= 9.0:
-				watching.append(other)
+		if int(other.get("room", -999)) != room_index:
+			continue
 
-		if watching.is_empty():
-			return
+		if bool(other.get("sleepy", false)):
+			continue
 
-		if rng.randf() < 0.5:
-			watching.shuffle()
-			_start_person_report(watching[0], true)
+		var is_watching: bool = (
+			bool(other.get("looking", false))
+			or bool(other.get("idle_watch_active", false))
+			or bool(other.get("idle_look_active", false))
+		)
+
+		if not is_watching:
+			continue
+
+		if other.node.global_position.distance_to(player.global_position) <= 9.0:
+			watching.append(other)
+
+	if watching.is_empty():
+		return
+
+	if rng.randf() < 0.5:
+		watching.shuffle()
+		_start_person_report(watching[0], true)
+
 func _spawn_security_guards() -> void:
 	security_spawn_pending = false
 
