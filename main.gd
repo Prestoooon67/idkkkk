@@ -34,10 +34,11 @@ var shoot_audio: AudioStreamPlayer
 var train_audio: AudioStreamPlayer
 var smoke=0
 var punch_audio: AudioStreamPlayer
+var interact_key_held := false
 var suspicion_idle_time := 0.0
 var shots_heard_timer := 0.0
-const SUSPICION_DECAY_DELAY := 12.0
-const SUSPICION_DECAY_RATE := 0.12
+const SUSPICION_DECAY_DELAY := 25.0
+const SUSPICION_DECAY_RATE := 0.025
 var gun_model: Node3D
 var gun_out := false
 var world_env: WorldEnvironment
@@ -1076,34 +1077,6 @@ func _notify_train_staff() -> void:
 	alert_label.text = "STAFF ALERT"
 	alert_time = 5.0
 	_say("A passenger has reported you. Train security is on the way!")
-func _start_person_report(p: Dictionary, urgent: bool = false) -> void:
-	if not is_instance_valid(p.get("node")):
-		return
-
-	if float(p.get("report_timer", -1.0)) >= 0.0:
-		return
-
-	p["report_timer"] = 2.0 if urgent else 3.0
-	p["phone_bob_time"] = 0.0
-
-	if is_instance_valid(p.get("phone_node")):
-		p.phone_node.queue_free()
-
-	var phone := MeshInstance3D.new()
-	phone.name = "ReportingPhone"
-
-	var phone_mesh := BoxMesh.new()
-	phone_mesh.size = Vector3(0.07, 0.13, 0.025)
-	phone.mesh = phone_mesh
-
-	var phone_material := StandardMaterial3D.new()
-	phone_material.albedo_color = Color(0.035, 0.04, 0.05)
-	phone_material.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-	phone.material_override = phone_material
-
-	p.node.add_child(phone)
-	phone.position = Vector3(0.0, 1.13, -0.25)
-	p["phone_node"] = phone
 
 	_say("A passenger is reporting you!")
 func _dispatch_security() -> void:
@@ -1126,7 +1099,38 @@ func _dispatch_security() -> void:
 	shot_position = player.global_position
 	get_tree().create_timer(1.2).timeout.connect(_spawn_security_guards)
 	
+func _report_pickpocket_witness(target: Dictionary) -> void:
+	if smoke == 0:
+		var watching: Array[Dictionary] = []
 
+		for other in people:
+			if other == target or not is_instance_valid(other.get("node")):
+				continue
+
+			if int(other.get("room", -999)) != room_index:
+				continue
+
+			if bool(other.get("sleepy", false)):
+				continue
+
+			var is_watching := (
+				bool(other.get("looking", false))
+				or bool(other.get("idle_watch_active", false))
+				or bool(other.get("idle_look_active", false))
+			)
+
+			if not is_watching:
+				continue
+
+			if other.node.global_position.distance_to(player.global_position) <= 9.0:
+				watching.append(other)
+
+		if watching.is_empty():
+			return
+
+		if rng.randf() < 0.5:
+			watching.shuffle()
+			_start_person_report(watching[0], true)
 func _spawn_security_guards() -> void:
 	security_spawn_pending = false
 
@@ -1264,45 +1268,86 @@ func _spawn_smoke_visual() -> void:
 					smoke=0
 		)
 
+
 func _update_security(delta: float) -> void:
 	if rating <= 0.0:
 		_dismiss_security()
 		return
+
 	for i in range(security_units.size() - 1, -1, -1):
 		var unit: Dictionary = security_units[i]
 		var guard := unit.get("node") as Node3D
+
 		if not is_instance_valid(guard):
 			security_units.remove_at(i)
 			continue
 
-		# Staff slow down as suspicion fades. Sitting below 2.5 lets them
-		# continue down the aisle instead of stopping to challenge the player.
 		var speed := 0.45 + rating * 0.72
-		var passing := is_sitting and rating < 2.5 and not bool(unit.get("saw_player_sit", false))
+		var passing := (
+			is_sitting
+			and rating < 2.5
+			and not bool(unit.get("saw_player_sit", false))
+		)
+
 		if passing:
-			var pass_target := Vector3(0.0,guard.global_position.y,player.global_position.z - 7.0)
+			# Walk all the way to the far end of the current carriage.
+			var carriage_end_z := (
+				-float(room_index) * ROOM_LENGTH
+				- ROOM_LENGTH * 0.5
+				- 0.75
+			)
+
+			var pass_target := Vector3(
+				0.0,
+				guard.global_position.y,
+				carriage_end_z
+			)
+
 			var pass_offset := pass_target - guard.global_position
+
 			if pass_offset.length() <= 0.85:
 				guard.queue_free()
 				security_units.remove_at(i)
 				continue
-			guard.global_position = guard.global_position.move_toward(pass_target,speed * delta)
+
+			guard.global_position = guard.global_position.move_toward(
+				pass_target,
+				speed * delta
+			)
+
 			if pass_offset.length_squared() > 0.0001:
-				guard.look_at(pass_target,Vector3.UP)
+				guard.look_at(pass_target, Vector3.UP)
+
 			continue
 
-		var flat_target := Vector3(player.global_position.x,guard.global_position.y,player.global_position.z)
+		var flat_target := Vector3(
+			player.global_position.x,
+			guard.global_position.y,
+			player.global_position.z
+		)
+
 		var offset := flat_target - guard.global_position
+
 		if offset.length() > 0.9:
-			guard.global_position = guard.global_position.move_toward(flat_target,speed * delta)
+			guard.global_position = guard.global_position.move_toward(
+				flat_target,
+				speed * delta
+			)
+
 			if offset.length_squared() > 0.0001:
-				var desired_yaw := atan2(-offset.x,-offset.z)
-				guard.rotation.y = lerp_angle(guard.rotation.y,desired_yaw,minf(1.0,delta * 5.0))
+				var desired_yaw := atan2(-offset.x, -offset.z)
+				guard.rotation.y = lerp_angle(
+					guard.rotation.y,
+					desired_yaw,
+					minf(1.0, delta * 5.0)
+				)
 		else:
 			_show_game_over("Train staff caught you!")
 			return
+
 	if security_units.is_empty():
 		security_dispatched = false
+
 
 func _show_game_over(reason: String) -> void:
 	if game_over:
@@ -1382,7 +1427,28 @@ func _physics_process(delta: float) -> void:
 
 
 
+
 func _input(event: InputEvent) -> void:
+	# Handle E separately so holding it cannot repeat interactions.
+	if event is InputEventKey:
+		var is_e_key: bool = event.keycode == KEY_E or event.physical_keycode == KEY_E
+
+		if is_e_key:
+			if not event.pressed:
+				interact_key_held = false
+				return
+
+			if event.echo or interact_key_held:
+				return
+
+			interact_key_held = true
+
+			if not game_over and not menu_open and not search_open and not inventory_open:
+				_interact()
+
+			get_viewport().set_input_as_handled()
+			return
+
 	if game_over:
 		return
 
@@ -1408,12 +1474,11 @@ func _input(event: InputEvent) -> void:
 			return
 
 		if not menu_open and not search_open:
-			if event.keycode == KEY_E or event.physical_keycode == KEY_E:
-				_interact()
-
 			match event.keycode:
-				KEY_I: _toggle_inventory()
-				KEY_F: _use_gadget()
+				KEY_I:
+					_toggle_inventory()
+				KEY_F:
+					_use_gadget()
 
 		get_viewport().set_input_as_handled()
 		return
@@ -1442,7 +1507,6 @@ func _input(event: InputEvent) -> void:
 				gun_model.visible = true
 				threatened_rooms[room_index] = true
 
-				# Immediately frighten every passenger in this room.
 				for p in people:
 					if not is_instance_valid(p.get("node")):
 						continue
@@ -2047,38 +2111,75 @@ func _open_search(p: Dictionary, count_notice := true) -> void:
 
 
 
-func _report_pickpocket_witness(target: Dictionary) -> void:
-	if smoke==0:
-		var watching: Array[Dictionary] = []
+func _start_person_report(p: Dictionary, remote_call := false) -> void:
+	if not is_instance_valid(p.get("node")):
+		return
 
-		for other in people:
-			if other == target or not is_instance_valid(other.get("node")):
-				continue
+	if float(p.get("report_timer", -1.0)) >= 0.0:
+		return
 
-			if int(other.get("room", -999)) != room_index:
-				continue
+	p.report_timer = rng.randf_range(2.5, 4.0)
 
-			if bool(other.get("sleepy", false)):
-				continue
+	var phone := Node3D.new()
+	phone.name = "ReportingPhone"
+	phone.position = Vector3(0.34, 1.13, -0.38)
+	p.node.add_child(phone)
 
-			var is_watching := (
-				bool(other.get("looking", false))
-				or bool(other.get("idle_watch_active", false))
-				or bool(other.get("idle_look_active", false))
-			)
+	var phone_body := MeshInstance3D.new()
+	var phone_mesh := BoxMesh.new()
+	phone_mesh.size = Vector3(0.19, 0.31, 0.055)
+	phone_body.mesh = phone_mesh
+	phone_body.material_override = mat(Color(0.015, 0.018, 0.025), 0.28)
+	phone.add_child(phone_body)
 
-			if not is_watching:
-				continue
+	var screen := MeshInstance3D.new()
+	var screen_mesh := BoxMesh.new()
+	screen_mesh.size = Vector3(0.145, 0.235, 0.012)
+	screen.mesh = screen_mesh
+	screen.position.z = -0.035
+	screen.material_override = mat(Color(0.12, 0.72, 0.95), 0.2)
+	phone.add_child(screen)
 
-			if other.node.global_position.distance_to(player.global_position) <= 9.0:
-				watching.append(other)
+	var call_dot := MeshInstance3D.new()
+	var dot_mesh := SphereMesh.new()
+	dot_mesh.radius = 0.035
+	dot_mesh.height = 0.07
+	call_dot.mesh = dot_mesh
+	call_dot.position = Vector3(0.0, 0.0, -0.045)
+	call_dot.material_override = mat(Color(1.0, 0.08, 0.06), 0.2)
+	phone.add_child(call_dot)
 
-		if watching.is_empty():
-			return
+	var phone_arm := p.node.get_node_or_null("RightArm") as Node3D
 
-		if rng.randf() < 0.5:
-			watching.shuffle()
-			_start_person_report(watching[0], true)
+	if is_instance_valid(phone_arm):
+		p.phone_arm = phone_arm
+		p.phone_arm_original_position = phone_arm.position
+		p.phone_arm_original_rotation = phone_arm.rotation
+
+		var arm_tween := create_tween()
+		arm_tween.set_parallel(true)
+		arm_tween.tween_property(phone_arm, "position", Vector3(0.30, 0.78, -0.28), 0.28)
+		arm_tween.tween_property(phone_arm, "rotation:z", 0.12, 0.28)
+
+	var label := Label3D.new()
+	label.name = "CallLabel"
+	label.text = "CALLING STAFF"
+	label.position = Vector3(0.0, 2.05, 0.0)
+	label.font_size = 34
+	label.billboard = BaseMaterial3D.BILLBOARD_ENABLED
+	label.modulate = Color(1.0, 0.12, 0.10)
+	label.outline_size = 12
+	label.pixel_size = 0.006
+	label.no_depth_test = true
+	p.node.add_child(label)
+
+	p.phone_node = phone
+	p.call_label = label
+	p.phone_bob_time = 0.0
+
+	alert_label.text = "%s IS CALLING STAFF — RETURN TO CAR %d" % [str(p.name).to_upper(), int(p.room) + 1]
+	alert_time = 6.0
+	_say("%s is calling train staff. Go back and interrupt the call!" % str(p.name))
 func _take_item(item: String) -> void:
 	if inventory.size() >= SLOT_COUNT:
 		_say("Inventory full. Open I to make room.")
@@ -2100,7 +2201,6 @@ func _take_cash() -> void:
 	if search_cash > 0:
 		_report_pickpocket_witness(selected_person)
 		_mark_suspicious_action(0.5)
-		_report_pickpocket_witness(selected_person)
 
 	money += search_cash
 	selected_person.cash = 0
